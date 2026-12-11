@@ -1,7 +1,7 @@
 if(NOT DEFINED CMAKE_SCRIPT_MODE_FILE)
     set(mpv_conf
         ${meson_conf_args}
-        -Damf=enabled
+        -Damf=disabled
         -Dbuild-date=true
         -Dcplugins=enabled
         -Dcuda-hwaccel=enabled
@@ -10,31 +10,31 @@ if(NOT DEFINED CMAKE_SCRIPT_MODE_FILE)
         -Dd3d11=enabled
         -Dd3d9-hwaccel=enabled
         -Ddirect3d=enabled
-        -Ddvda=enabled
-        -Ddvdnav=enabled
-        -Degl-angle=enabled
+        -Ddvda=disabled
+        -Ddvdnav=disabled
+        -Degl-angle=disabled
         -Dgl-dxinterop-d3d9=enabled
         -Dgl-dxinterop=enabled
         -Dgl-win32=enabled
         -Dgl=enabled
         -Diconv=enabled
-        -Djavascript=enabled
+        -Djavascript=disabled
         -Djpeg=enabled
         -Dlcms2=enabled
         -Dlibarchive=enabled
         -Dlibavdevice=enabled
         -Dlibbluray=enabled
-        -Dlibcurl=enabled
+        -Dlibcurl=disabled
         -Dlua=luajit
-        -Dopenal=enabled
-        -Drubberband=enabled
-        -Dsdl2-gamepad=enabled
+        -Dopenal=disabled
+        -Drubberband=disabled
+        -Dsdl2-gamepad=disabled
         -Dshaderc=enabled
         -Dspirv-cross=enabled
         -Duchardet=enabled
-        -Dvaapi-win32=enabled
-        -Dvaapi=enabled
-        -Dvapoursynth=enabled
+        -Dvaapi-win32=disabled
+        -Dvaapi=disabled
+        -Dvapoursynth=disabled
         -Dvector=enabled
         -Dvulkan=enabled
         -Dwasapi=enabled
@@ -46,30 +46,21 @@ if(NOT DEFINED CMAKE_SCRIPT_MODE_FILE)
     )
     ExternalProject_Add(mpv
         DEPENDS
-            angle-headers
             nvcodec-headers
             ffmpeg
             fribidi
             lcms2
             libarchive
             libass
-            libdvdnav
-            libdvdread
             libiconv
             libjpeg
             libpng
             luajit
-            rubberband
             uchardet
-            openal-soft
-            mujs
             vulkan
             shaderc
             libplacebo
             spirv-cross
-            vapoursynth
-            libsdl2
-            curl
         GIT_REPOSITORY https://github.com/mpv-player/mpv.git
         SOURCE_DIR ${SOURCE_LOCATION}
         GIT_CLONE_FLAGS "--depth=1 --filter=tree:0"
@@ -81,7 +72,7 @@ if(NOT DEFINED CMAKE_SCRIPT_MODE_FILE)
         CONFIGURE_COMMAND ${CMAKE_COMMAND} -E copy_directory <SOURCE_DIR> <BINARY_DIR>/source/${package}
         COMMAND ${EXEC} meson setup --reconfigure <BINARY_DIR>/build <BINARY_DIR>/source/${package}
             ${mpv_conf}
-            -Dlibmpv=true
+            -Dlibmpv=false
             -Dcplayer=true
         ${trim_path} <BINARY_DIR>/build/config.h
         BUILD_ENVIRONMENT_MODIFICATION
