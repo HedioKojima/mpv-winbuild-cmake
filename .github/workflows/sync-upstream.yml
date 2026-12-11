@@ -1,0 +1,165 @@
+name: Sync upstream
+
+on:
+  schedule:
+    # 每天 UTC 03:17（北京时间 11:17）检查一次上游
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      reset_base:
+        description: '忽略 ci-state 记录的基点，改用作者识别重新定位自己的提交'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/Andarwinux/mpv-winbuild-cmake.git
+  UPSTREAM_REF: master
+  # 个人分支；默认取仓库默认分支
+  BRANCH: ${{ github.event.repository.default_branch }}
+  # 记录“上次同步到哪个上游提交”的状态分支，只放一个 base 文件
+  STATE_BRANCH: ci-state
+  # 回退方案用：自己的提交作者邮箱（空格分隔，可写多个）
+  OWNER_EMAILS: HedioKojima@users.noreply.github.com
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Rebase onto upstream
+        id: sync
+        env:
+          RESET_BASE: ${{ inputs.reset_base }}
+        run: |
+          set -uo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config rerere.enabled true
+
+          git remote add upstream "$UPSTREAM_URL" 2>/dev/null || git remote set-url upstream "$UPSTREAM_URL"
+          git fetch --prune upstream "$UPSTREAM_REF"
+          git fetch --prune origin "+refs/heads/$STATE_BRANCH:refs/remotes/origin/$STATE_BRANCH" 2>/dev/null || true
+          UP="upstream/$UPSTREAM_REF"
+
+          if git merge-base --is-ancestor "$UP" HEAD; then
+            echo "已经基于上游最新提交，无需同步"
+            echo "changed=0" >> "$GITHUB_OUTPUT"
+            echo "conflict=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 决定“自己的提交”从哪里开始：优先读 ci-state 里记录的基点。
+          # 上游 force-push / amend 会在你的提交下面留下“孤儿提交”，
+          # 按记录的基点切一刀，孤儿就被自动丢掉，不参与重放。
+          BASE=""
+          if [ "${RESET_BASE}" != "true" ]; then
+            BASE=$(git show "origin/$STATE_BRANCH:base" 2>/dev/null | tr -d '[:space:]' || true)
+          fi
+
+          if [ -n "$BASE" ] && git cat-file -e "$BASE^{commit}" 2>/dev/null \
+             && git merge-base --is-ancestor "$BASE" HEAD; then
+            echo "基点来自 $STATE_BRANCH: $BASE"
+          else
+            echo "没有可用的基点记录，回退到作者识别"
+            BASE=""
+            re=$(echo $OWNER_EMAILS | tr ' ' '|')
+            oldest=$(git log --reverse --format='%H %ae' "$UP..HEAD" | awk -v re="$re" '$2 ~ re {print $1; exit}')
+            if [ -n "$oldest" ]; then
+              BASE=$(git rev-parse "$oldest^")
+              echo "按作者识别出的起点: $BASE（首个自己的提交 $oldest）"
+            else
+              echo "无法识别自己的提交，拒绝重写分支" >&2
+              echo "conflict=2" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          ours=$(git rev-list --count "$BASE..HEAD")
+          echo "待重放的自己的提交: $ours 个"
+          git log --oneline "$BASE..HEAD"
+          if [ "$ours" -lt 1 ]; then
+            echo "基点之后没有自己的提交，分支可能被覆盖过，拒绝重写" >&2
+            echo "conflict=2" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "changed=1" >> "$GITHUB_OUTPUT"
+          if git rebase --onto "$UP" "$BASE" > /tmp/rebase.log 2>&1; then
+            echo "conflict=0" >> "$GITHUB_OUTPUT"
+            git log --oneline "$UP..HEAD"
+          else
+            echo "conflict=1" >> "$GITHUB_OUTPUT"
+            git rebase --abort || true
+            cat /tmp/rebase.log
+          fi
+
+      - name: Push
+        if: steps.sync.outputs.changed == '1' && steps.sync.outputs.conflict == '0'
+        run: git push --force-with-lease origin "HEAD:${BRANCH}"
+
+      - name: Record sync base
+        if: steps.sync.outputs.changed == '1' && steps.sync.outputs.conflict == '0'
+        run: |
+          set -euo pipefail
+          # 用 plumbing 造一个只含 base 文件的状态提交，不动工作区
+          base=$(git rev-parse "upstream/$UPSTREAM_REF")
+          blob=$(printf '%s\n' "$base" | git hash-object -w --stdin)
+          tree=$(printf '100644 blob %s\tbase\n' "$blob" | git mktree)
+          commit=$(git commit-tree "$tree" -m "sync base $base")
+          git push --force origin "$commit:refs/heads/$STATE_BRANCH"
+
+      - name: Close stale sync issues
+        if: steps.sync.outputs.conflict == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 同步恢复正常后，把之前报警的冲突 issue 自动关掉
+          gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search '上游同步冲突 in:title' --json number --jq '.[].number' \
+            | while read -r n; do
+                [ -n "$n" ] && gh issue close "$n" --repo "$GITHUB_REPOSITORY" \
+                  --comment "同步已恢复正常，自动关闭。"
+              done
+
+      - name: Open issue on conflict
+        if: steps.sync.outputs.conflict == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="上游同步冲突 $(date -u +%F)"
+          body=$(printf '`%s` 自动 rebase 失败。\n\n常见原因：\n- 上游改到了和你改动相同的行；\n- `ci-state` 里的基点缺失，孤儿提交被一起重放（可勾选 `reset_base` 重跑）。\n\n本地处理：\n\n```bash\ngit fetch upstream\nBASE=$(git show origin/ci-state:base)\ngit rebase --onto upstream/master "$BASE"\n# 解决冲突后\ngit rebase --continue\ngit push --force-with-lease\n```\n\n或直接用仓库里的脚本：`./sync-upstream.sh --push`\n\n冲突输出：\n\n```\n%s\n```\n' "$UPSTREAM_REF" "$(tail -40 /tmp/rebase.log 2>/dev/null)")
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$title in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
+          exit 1
+
+      - name: Open issue when own commits cannot be located
+        if: steps.sync.outputs.conflict == '2'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="上游同步：无法识别个人提交 $(date -u +%F)"
+          body=$(printf '没能在分支历史里定位“属于你的提交”，因此拒绝重写分支，保持现状。\n\n检查 `ci-state` 分支是否存在、基点是否失效，或在工作流 `OWNER_EMAILS` 里补全你的提交邮箱后，勾选 `reset_base` 重跑。\n')
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$title in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
+          exit 1
