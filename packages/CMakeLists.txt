@@ -104,6 +104,67 @@ list(APPEND ep
     qbittorrent
     mpc-qt
 )
+
+# --- 本地精简：只保留 mpv.exe / FFmpeg 播放需要的包 ---
+list(REMOVE_ITEM ep
+    libsamplerate
+    rubberband
+    ogg
+    vorbis
+    opus
+    speex
+    libmodplug
+    game-music-emu
+    x265
+    libdvdcss
+    libdvdread
+    libdvdnav
+    fontconfig
+    libvpl
+    amf-headers
+    avisynth-headers
+    libmysofa
+    aom
+    vapoursynth
+    openssl
+    libssh
+    libsrt
+    angle-headers
+    mujs
+    libsdl2
+    openal-soft
+    libva
+    libaribcaption
+    opencl-header
+    opencl
+    liblc3
+    libvidstab
+    frei0r
+    codec2
+    ggml
+    whisper
+    ngtcp2
+    nghttp3
+    nghttp2
+    c-ares
+    libpsl
+    curl
+    chromaprint
+    mpv-debug-plugin
+    mpv-menu-plugin
+    sqlite
+    zenlib
+    libmediainfo
+    mediainfo
+    qt6-qtbase
+    qt6-qttools
+    qt6-qtsvg
+    boost
+    libtorrent
+    qbittorrent
+    mpc-qt
+)
+
 foreach(package IN LISTS ep)
     if(NOT ${SINGLE_SOURCE_LOCATION} STREQUAL "")
         set(SOURCE_LOCATION "${SINGLE_SOURCE_LOCATION}/${package}")
