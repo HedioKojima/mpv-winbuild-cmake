@@ -1,0 +1,2051 @@
+From e38a129081db2123f6c4cebbd215424082c1155b Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Kacper=20Michaj=C5=82ow?= <kasper93@gmail.com>
+Date: Sat, 28 Nov 2026 03:49:53 +0100
+Subject: [PATCH] osd: render the subtitles, the OSD and the script overlays on
+ job threads
+
+Render the OSD objects on worker threads instead of holding the OSD lock
+while a subtitle or an overlay is rendered, stage the result with the
+queued frame, and let vo_gpu_next take the blended subtitles from
+libplacebo through pl_frame.acquire_overlays.
+
+Adds --osd-thread=<yes|no> (default: yes) to render on the drawing thread
+as before.
+
+Net result of mpv-player/mpv#18916 (44 commits), squashed into one commit
+for use as a build patch.
+---
+ DOCS/interface-changes/osd-thread.txt |   1 +
+ DOCS/man/options.rst                  |   4 +
+ options/options.c                     |   2 +
+ options/options.h                     |   1 +
+ player/core.h                         |   1 +
+ player/playloop.c                     |   2 +-
+ player/video.c                        |   1 +
+ sub/dec_sub.c                         | 182 +++++++++++--
+ sub/dec_sub.h                         |   4 +-
+ sub/osd.c                             | 379 +++++++++++++++++++++++---
+ sub/osd.h                             |   5 +
+ sub/osd_libass.c                      | 201 ++++++++------
+ sub/osd_state.h                       |  60 +++-
+ sub/packer.c                          |  36 ++-
+ sub/sd.h                              |   5 +-
+ sub/sd_ass.c                          |  30 +-
+ sub/sd_lavc.c                         |   7 +-
+ sub/sd_sbr.c                          |   3 +-
+ video/out/bitmap_packer.c             |   7 +-
+ video/out/gpu_next/video.c            | 151 +++++++---
+ video/out/vo.c                        |   6 +
+ 21 files changed, 867 insertions(+), 221 deletions(-)
+ create mode 100644 DOCS/interface-changes/osd-thread.txt
+
+diff --git a/DOCS/interface-changes/osd-thread.txt b/DOCS/interface-changes/osd-thread.txt
+new file mode 100644
+index 000000000..2ed8ff86a
+--- /dev/null
++++ b/DOCS/interface-changes/osd-thread.txt
+@@ -0,0 +1 @@
++add `--osd-thread`
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index bc357b5a2..50baf1487 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -5094,6 +5094,10 @@ OSD
+     Set the text layout engine used by libass for the OSD. Default: complex.
+     See also ``--sub-shaper``
+ 
++``--osd-thread=<yes|no>``
++    Render the subtitles, the OSD and the overlays of scripts on separate
++    threads instead of the thread that draws the video (default: yes).
++
+ Screenshot
+ ----------
+ 
+diff --git a/options/options.c b/options/options.c
+index 89eef562b..d6bb564b2 100644
+--- a/options/options.c
++++ b/options/options.c
+@@ -432,10 +432,12 @@ const struct m_sub_options mp_osd_render_sub_opts = {
+         {"osd-glyph-limit", OPT_INT(osd_glyph_limit)},
+         {"osd-bitmap-max-size", OPT_INT(osd_bitmap_max_size)},
+         {"osd-shaper", OPT_CHOICE(osd_shaper, {"simple", 0}, {"complex", 1})},
++        {"osd-thread", OPT_BOOL(osd_thread)},
+         {0}
+     },
+     .size = sizeof(OPT_BASE_STRUCT),
+     .defaults = &(OPT_BASE_STRUCT){
++        .osd_thread = true,
+         .osd_scale = 1,
+         .osd_scale_by_window = true,
+         .osd_selected_color = {250, 189, 47, 255},
+diff --git a/options/options.h b/options/options.h
+index 063fef833..2ff89401d 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -157,6 +157,7 @@ struct mp_osd_render_opts {
+     int osd_glyph_limit;
+     int osd_bitmap_max_size;
+     int osd_shaper;
++    bool osd_thread;
+ };
+ 
+ struct mp_bluray_opts {
+diff --git a/player/core.h b/player/core.h
+index 2e800197c..ca71462a6 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -650,6 +650,7 @@ void run_playloop(struct MPContext *mpctx);
+ void mp_idle(struct MPContext *mpctx);
+ void idle_loop(struct MPContext *mpctx);
+ int handle_force_window(struct MPContext *mpctx, bool force);
++void handle_playback_time(struct MPContext *mpctx);
+ void seek_to_last_frame(struct MPContext *mpctx);
+ void update_screensaver_state(struct MPContext *mpctx);
+ void update_ab_loop_clip(struct MPContext *mpctx);
+diff --git a/player/playloop.c b/player/playloop.c
+index 234574afd..b6a780f91 100644
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -1131,7 +1131,7 @@ static void handle_dummy_ticks(struct MPContext *mpctx)
+ }
+ 
+ // Update current playback time.
+-static void handle_playback_time(struct MPContext *mpctx)
++void handle_playback_time(struct MPContext *mpctx)
+ {
+     if (mpctx->vo_chain &&
+         !mpctx->vo_chain->is_sparse &&
+diff --git a/player/video.c b/player/video.c
+index 7043f5658..317faa7cf 100644
+--- a/player/video.c
++++ b/player/video.c
+@@ -1337,6 +1337,7 @@ void write_video(struct MPContext *mpctx)
+ 
+     schedule_frame(mpctx, frame);
+ 
++    handle_playback_time(mpctx);
+     mpctx->osd_force_update = true;
+     update_osd_msg(mpctx);
+ 
+diff --git a/sub/dec_sub.c b/sub/dec_sub.c
+index 33b387866..026641722 100644
+--- a/sub/dec_sub.c
++++ b/sub/dec_sub.c
+@@ -33,6 +33,7 @@
+ #include "common/recorder.h"
+ #include "misc/dispatch.h"
+ #include "osdep/threads.h"
++#include "video/mp_image.h"
+ 
+ extern const struct sd_functions sd_ass;
+ extern const struct sd_functions sd_lavc;
+@@ -49,9 +50,26 @@ static const struct sd_functions *const sd_list[] = {
+     NULL
+ };
+ 
++#define SUB_CACHE_SIZE 4
++
++struct sub_cache_entry {
++    struct sub_bitmaps *res;    // NULL if nothing is shown
++    struct mp_osd_res dim;
++    int format;
++    double pts;                 // as passed to sub_get_bitmaps()
++    double pts_end;             // the result holds from pts until before this
++    double sub_pts, sub_end;
++    uint64_t age;               // 0 if unused
++};
++
+ struct dec_sub {
+     mp_mutex lock;
+ 
++    mp_mutex cache_lock;
++    struct sub_cache_entry cache[SUB_CACHE_SIZE];
++    uint64_t cache_age;
++    int change_id;
++
+     struct mp_log *log;
+     struct mpv_global *global;
+     struct demux_packet_pool *packet_pool;
+@@ -70,6 +88,7 @@ struct dec_sub {
+     double last_pkt_pts;
+     bool preload_attempted;
+     double video_fps;
++    struct mp_image_params video_params;
+     double sub_speed;
+     bool sub_visible;
+ 
+@@ -126,6 +145,67 @@ static double pts_from_subtitle(struct dec_sub *sub, double pts)
+     return pts;
+ }
+ 
++static void drop_results(struct dec_sub *sub, double sub_pts)
++{
++    mp_mutex_lock(&sub->cache_lock);
++    for (int n = 0; n < SUB_CACHE_SIZE; n++) {
++        struct sub_cache_entry *e = &sub->cache[n];
++        if (e->sub_pts >= sub_pts || e->sub_end > sub_pts) {
++            talloc_free(e->res);
++            *e = (struct sub_cache_entry){0};
++        }
++    }
++    mp_mutex_unlock(&sub->cache_lock);
++}
++
++// pts_end lies before pts with backward playback.
++static bool result_holds(struct sub_cache_entry *e, double pts)
++{
++    return e->pts == pts || (pts > MPMIN(e->pts, e->pts_end) && pts < MPMAX(e->pts, e->pts_end));
++}
++
++static bool get_result(struct dec_sub *sub, struct mp_osd_res dim, int format,
++                       double pts, struct sub_bitmaps **res)
++{
++    bool found = false;
++    mp_mutex_lock(&sub->cache_lock);
++    for (int n = 0; n < SUB_CACHE_SIZE && !found; n++) {
++        struct sub_cache_entry *e = &sub->cache[n];
++        if (e->age && result_holds(e, pts) && e->format == format && osd_res_equals(e->dim, dim)) {
++            e->age = ++sub->cache_age;
++            if (res)
++                *res = sub_bitmaps_copy(NULL, e->res);
++            found = true;
++        }
++    }
++    mp_mutex_unlock(&sub->cache_lock);
++    return found;
++}
++
++static void put_result(struct dec_sub *sub, struct sub_cache_entry entry)
++{
++    mp_mutex_lock(&sub->cache_lock);
++    struct sub_cache_entry *e = &sub->cache[0];
++    for (int n = 1; n < SUB_CACHE_SIZE; n++) {
++        if (sub->cache[n].age < e->age)
++            e = &sub->cache[n];
++    }
++    talloc_free(e->res);
++    *e = entry;
++    e->age = ++sub->cache_age;
++    mp_mutex_unlock(&sub->cache_lock);
++}
++
++static void decode_packet(struct dec_sub *sub, struct demux_packet *pkt)
++{
++    double from = sub->sd->driver->decode(sub->sd, pkt);
++    // The timing fixes reach back from there. The decoders round times down
++    // to ms.
++    from -= (sub->opts->sub_fix_timing_threshold + 1) / 1000.0;
++    // Results before the start of the segment are from the previous decoder.
++    drop_results(sub, MPMAX(from, sub->start));
++}
++
+ static void wakeup_demux(void *ctx)
+ {
+     struct mp_dispatch_queue *q = ctx;
+@@ -154,6 +234,7 @@ void sub_destroy(struct dec_sub *sub)
+         sub->sd->driver->uninit(sub->sd);
+     }
+     talloc_free(sub->sd);
++    mp_mutex_destroy(&sub->cache_lock);
+     mp_mutex_destroy(&sub->lock);
+     talloc_free(sub);
+ }
+@@ -218,6 +299,7 @@ struct dec_sub *sub_create(struct mpv_global *global, struct track *track,
+     sub->opts = sub->opts_cache->opts;
+     sub->shared_opts = sub->shared_opts_cache->opts;
+     mp_mutex_init(&sub->lock);
++    mp_mutex_init(&sub->cache_lock);
+ 
+     sub->sd = init_decoder(sub);
+     if (sub->sd) {
+@@ -238,6 +320,7 @@ static void update_segment(struct dec_sub *sub)
+         MP_VERBOSE(sub, "Switch segment: %f at %f\n", sub->new_segment->start,
+                    sub->last_vo_pts);
+ 
++        drop_results(sub, sub->new_segment->start);
+         sub->codec = sub->new_segment->codec;
+         sub->start = sub->new_segment->start;
+         sub->end = sub->new_segment->end;
+@@ -247,12 +330,14 @@ static void update_segment(struct dec_sub *sub)
+             talloc_free(sub->sd);
+             sub->sd = new;
+             update_subtitle_speed(sub);
++            if (sub->sd->driver->control)
++                sub->sd->driver->control(sub->sd, SD_CTRL_SET_VIDEO_PARAMS, &sub->video_params);
+         } else {
+             // We'll just keep the current decoder, and feed it possibly
+             // invalid data (not our fault if it crashes or something).
+             MP_ERR(sub, "Can't change to new codec.\n");
+         }
+-        sub->sd->driver->decode(sub->sd, sub->new_segment);
++        decode_packet(sub, sub->new_segment);
+         talloc_free(sub->new_segment);
+         sub->new_segment = NULL;
+     }
+@@ -285,7 +370,7 @@ void sub_preload(struct dec_sub *sub)
+         }
+         if (!pkt)
+             break;
+-        sub->sd->driver->decode(sub->sd, pkt);
++        decode_packet(sub, pkt);
+         MP_TARRAY_APPEND(sub, sub->cached_pkts, sub->num_cached_pkts, pkt);
+     }
+ 
+@@ -395,7 +480,7 @@ void sub_read_packets(struct dec_sub *sub, double video_pts, bool force,
+         }
+ 
+         if (!(sub->preload_attempted && sub->sd->preload_ok))
+-            sub->sd->driver->decode(sub->sd, pkt);
++            decode_packet(sub, pkt);
+     }
+     if (sub->cached_pkts && sub->num_cached_pkts) {
+         bool visible = is_packet_visible(sub->cached_pkts[sub->cached_pkt_pos], video_pts);
+@@ -412,29 +497,72 @@ void sub_redecode_cached_packets(struct dec_sub *sub)
+     mp_mutex_lock(&sub->lock);
+     int index = sub->cached_pkt_pos;
+     while (index < sub->num_cached_pkts) {
+-        sub->sd->driver->decode(sub->sd, sub->cached_pkts[index]);
++        decode_packet(sub, sub->cached_pkts[index]);
+         ++index;
+     }
+     mp_mutex_unlock(&sub->lock);
+ }
+ 
++bool sub_has_bitmaps(struct dec_sub *sub, struct mp_osd_res dim, int format,
++                     double pts)
++{
++    return get_result(sub, dim, format, pts, NULL);
++}
++
+ // Unref sub_bitmaps.rc to free the result. May return NULL.
+ struct sub_bitmaps *sub_get_bitmaps(struct dec_sub *sub, struct mp_osd_res dim,
+                                     int format, double pts)
+ {
++    struct sub_bitmaps *res = NULL;
++    if (get_result(sub, dim, format, pts, &res))
++        return res;
++
+     mp_mutex_lock(&sub->lock);
+ 
+-    pts = pts_to_subtitle(sub, pts);
++    // Another thread may have rendered it while this one waited for the lock.
++    if (get_result(sub, dim, format, pts, &res)) {
++        mp_mutex_unlock(&sub->lock);
++        return res;
++    }
+ 
+-    sub->last_vo_pts = pts;
+-    update_segment(sub);
++    double sub_pts = pts_to_subtitle(sub, pts);
++    double sub_end = sub_pts;
++    if (!sub->shared_opts->sub_visibility[sub->order])
++        goto done;
+ 
+-    struct sub_bitmaps *res = NULL;
++    sub->last_vo_pts = sub_pts;
++    update_segment(sub);
+ 
+-    if (!(sub->end != MP_NOPTS_VALUE && pts >= sub->end) &&
++    if (!(sub->end != MP_NOPTS_VALUE && sub_pts >= sub->end) &&
+         sub->sd->driver->get_bitmaps)
+-        res = sub->sd->driver->get_bitmaps(sub->sd, dim, format, pts);
++    {
++        res = sub->sd->driver->get_bitmaps(sub->sd, dim, format, sub_pts);
++        if (sub->sd->driver->get_bitmaps_end) {
++            sub_end = sub->sd->driver->get_bitmaps_end(sub->sd, sub_pts);
++            // Segments switch only when a render reaches them.
++            if (sub->end != MP_NOPTS_VALUE)
++                sub_end = MPMIN(sub_end, sub->end);
++            if (sub->new_segment)
++                sub_end = MPMIN(sub_end, sub->new_segment->start);
++        }
++    }
+ 
++    // The decoders tell whether the bitmaps differ from the previous ones.
++    // A result that is kept needs an identity.
++    if (res) {
++        sub->change_id += res->change_id;
++        res->change_id = sub->change_id;
++    }
++
++done:
++    // Without a time the result could not be dropped by time.
++    if (pts != MP_NOPTS_VALUE) {
++        put_result(sub, (struct sub_cache_entry){
++            .res = sub_bitmaps_copy(NULL, res), .dim = dim, .format = format,
++            .pts = pts, .pts_end = pts_from_subtitle(sub, sub_end),
++            .sub_pts = sub_pts, .sub_end = sub_end,
++        });
++    }
+     mp_mutex_unlock(&sub->lock);
+     return res;
+ }
+@@ -490,6 +618,7 @@ struct sd_times sub_get_times(struct dec_sub *sub, double pts)
+ void sub_reset(struct dec_sub *sub)
+ {
+     mp_mutex_lock(&sub->lock);
++    drop_results(sub, -INFINITY);
+     if (sub->sd->driver->reset)
+         sub->sd->driver->reset(sub->sd);
+     sub->last_pkt_pts = MP_NOPTS_VALUE;
+@@ -503,6 +632,7 @@ void sub_reset(struct dec_sub *sub)
+ void sub_select(struct dec_sub *sub, bool selected)
+ {
+     mp_mutex_lock(&sub->lock);
++    drop_results(sub, -INFINITY);
+     if (sub->sd->driver->select)
+         sub->sd->driver->select(sub->sd, selected);
+     mp_mutex_unlock(&sub->lock);
+@@ -513,12 +643,24 @@ int sub_control(struct dec_sub *sub, enum sd_ctrl cmd, void *arg)
+     int r = CONTROL_UNKNOWN;
+     mp_mutex_lock(&sub->lock);
+     bool propagate = false;
++    bool changed = true;
+     switch (cmd) {
+     case SD_CTRL_SET_VIDEO_DEF_FPS:
++        changed = sub->video_fps != *(double *)arg;
+         sub->video_fps = *(double *)arg;
+         update_subtitle_speed(sub);
+         break;
++    case SD_CTRL_SET_VIDEO_PARAMS:
++        changed = !mp_image_params_static_equal(&sub->video_params, arg);
++        sub->video_params = *(struct mp_image_params *)arg;
++        propagate = true;
++        break;
++    case SD_CTRL_SET_ANIMATED_CHECK:
++        changed = false;
++        propagate = true;
++        break;
+     case SD_CTRL_SUB_STEP: {
++        changed = false;
+         double *a = arg;
+         double arg2[2] = {a[0], a[1]};
+         arg2[0] = pts_to_subtitle(sub, arg2[0]);
+@@ -545,6 +687,8 @@ int sub_control(struct dec_sub *sub, enum sd_ctrl cmd, void *arg)
+     default:
+         propagate = true;
+     }
++    if (changed)
++        drop_results(sub, -INFINITY);
+     if (propagate && sub->sd->driver->control)
+         r = sub->sd->driver->control(sub->sd, cmd, arg);
+     mp_mutex_unlock(&sub->lock);
+@@ -561,26 +705,12 @@ void sub_set_recorder_sink(struct dec_sub *sub, struct mp_recorder_sink *sink)
+ void sub_set_play_dir(struct dec_sub *sub, int dir)
+ {
+     mp_mutex_lock(&sub->lock);
++    if (sub->play_dir != dir)
++        drop_results(sub, -INFINITY);
+     sub->play_dir = dir;
+     mp_mutex_unlock(&sub->lock);
+ }
+ 
+-bool sub_is_primary_visible(struct dec_sub *sub)
+-{
+-    mp_mutex_lock(&sub->lock);
+-    bool ret = sub->shared_opts->sub_visibility[0];
+-    mp_mutex_unlock(&sub->lock);
+-    return ret;
+-}
+-
+-bool sub_is_secondary_visible(struct dec_sub *sub)
+-{
+-    mp_mutex_lock(&sub->lock);
+-    bool ret = sub->shared_opts->sub_visibility[1];
+-    mp_mutex_unlock(&sub->lock);
+-    return ret;
+-}
+-
+ static int sub_line_cmp(const void *a, const void *b)
+ {
+     const struct sub_line *la = a, *lb = b;
+diff --git a/sub/dec_sub.h b/sub/dec_sub.h
+index 63832cb68..6aca43033 100644
+--- a/sub/dec_sub.h
++++ b/sub/dec_sub.h
+@@ -63,6 +63,8 @@ void sub_read_packets(struct dec_sub *sub, double video_pts, bool force,
+                       bool *packets_read, bool *sub_updated);
+ struct sub_bitmaps *sub_get_bitmaps(struct dec_sub *sub, struct mp_osd_res dim,
+                                     int format, double pts);
++bool sub_has_bitmaps(struct dec_sub *sub, struct mp_osd_res dim, int format,
++                     double pts);
+ char *sub_get_text(struct dec_sub *sub, double pts, enum sd_text_type type);
+ char *sub_ass_get_extradata(struct dec_sub *sub);
+ struct sd_times sub_get_times(struct dec_sub *sub, double pts);
+@@ -73,8 +75,6 @@ void sub_reset(struct dec_sub *sub);
+ void sub_select(struct dec_sub *sub, bool selected);
+ void sub_set_recorder_sink(struct dec_sub *sub, struct mp_recorder_sink *sink);
+ void sub_set_play_dir(struct dec_sub *sub, int dir);
+-bool sub_is_primary_visible(struct dec_sub *sub);
+-bool sub_is_secondary_visible(struct dec_sub *sub);
+ 
+ int sub_control(struct dec_sub *sub, enum sd_ctrl cmd, void *arg);
+ 
+diff --git a/sub/osd.c b/sub/osd.c
+index 0a073bd71..625adfc13 100644
+--- a/sub/osd.c
++++ b/sub/osd.c
+@@ -28,6 +28,7 @@
+ #include "osdep/timer.h"
+ 
+ #include "mpv_talloc.h"
++#include "misc/thread_pool.h"
+ #include "options/m_config.h"
+ #include "options/options.h"
+ #include "common/global.h"
+@@ -168,14 +169,20 @@ struct osd_state *osd_create(struct mpv_global *global)
+         .stats = stats_ctx_create(osd, global, "osd"),
+     };
+     mp_mutex_init(&osd->lock);
++    mp_cond_init(&osd->wakeup);
+     osd->opts = osd->opts_cache->opts;
++    // The two subtitle tracks, the OSD and the script overlays have one job
++    // each at most.
++    osd->pool = mp_thread_pool_create(osd, 0, 0, 4);
+ 
+     for (int n = 0; n < MAX_OSD_PARTS; n++) {
+         struct osd_object *obj = talloc(osd, struct osd_object);
+         *obj = (struct osd_object) {
++            .osd = osd,
+             .type = n,
+             .text = talloc_strdup(obj, ""),
+             .progbar_state = {.type = -1},
++            .state_id = 1,
+             .vo_change_id = 1,
+         };
+         osd->objs[n] = obj;
+@@ -183,6 +190,7 @@ struct osd_state *osd_create(struct mpv_global *global)
+ 
+     osd->objs[OSDTYPE_SUB]->is_sub = true;
+     osd->objs[OSDTYPE_SUB2]->is_sub = true;
++    osd->objs[OSDTYPE_OSD]->shown_id = 1;
+ 
+     return osd;
+ }
+@@ -191,23 +199,60 @@ void osd_free(struct osd_state *osd)
+ {
+     if (!osd)
+         return;
++    talloc_free(osd->pool);
+     osd_destroy_backend(osd);
++    talloc_free(osd->objs[OSDTYPE_OSD]->result.imgs);
++    talloc_free(osd->objs[OSDTYPE_OSD]->next_result.imgs);
++    talloc_free(osd->objs[OSDTYPE_EXTERNAL]->result.imgs);
++    talloc_free(osd->objs[OSDTYPE_EXTERNAL]->next_result.imgs);
+     talloc_free(osd->objs[OSDTYPE_EXTERNAL2]->image_overlay);
+     talloc_free(osd->objs[OSDTYPE_DISC_MENU]->image_overlay);
++    mp_cond_destroy(&osd->wakeup);
+     mp_mutex_destroy(&osd->lock);
+     talloc_free(osd);
+ }
+ 
++// What was rendered ahead is what the frame of the VO shows now.
++static void take_next_result(struct osd_object *obj)
++{
++    if (obj->next_result.id > obj->result.id) {
++        talloc_free(obj->result.imgs);
++        obj->result = obj->next_result;
++        obj->next_result = (struct osd_result){0};
++    }
++}
++
++void osd_take_staged(struct osd_state *osd)
++{
++    mp_mutex_lock(&osd->lock);
++    struct osd_object *obj = osd->objs[OSDTYPE_OSD];
++    if (obj->staged_text) {
++        talloc_free(obj->text);
++        obj->text = obj->staged_text;
++        obj->staged_text = NULL;
++    }
++    if (obj->staged_progbar) {
++        MPSWAP(struct osd_progbar_state, obj->progbar_state, obj->staged_progbar_state);
++        obj->staged_progbar = false;
++    }
++    obj->shown_id = obj->state_id;
++    take_next_result(obj);
++    struct osd_object *ext = osd->objs[OSDTYPE_EXTERNAL];
++    ext->shown_id = 0;
++    take_next_result(ext);
++    mp_mutex_unlock(&osd->lock);
++}
++
+ void osd_set_text(struct osd_state *osd, const char *text)
+ {
+     mp_mutex_lock(&osd->lock);
+     struct osd_object *osd_obj = osd->objs[OSDTYPE_OSD];
+     if (!text)
+         text = "";
+-    if (strcmp(osd_obj->text, text) != 0) {
+-        talloc_free(osd_obj->text);
+-        osd_obj->text = talloc_strdup(osd_obj, text);
+-        osd_obj->osd_changed = true;
++    if (strcmp(osd_obj->staged_text ? osd_obj->staged_text : osd_obj->text, text) != 0) {
++        talloc_free(osd_obj->staged_text);
++        osd_obj->staged_text = talloc_strdup(osd_obj, text);
++        osd_obj->state_id += 1;
+         osd->want_redraw_notification = true;
+     }
+     mp_mutex_unlock(&osd->lock);
+@@ -218,6 +263,8 @@ void osd_set_sub(struct osd_state *osd, int index, struct dec_sub *dec_sub)
+     mp_mutex_lock(&osd->lock);
+     if (index >= 0 && index < 2) {
+         struct osd_object *obj = osd->objs[OSDTYPE_SUB + index];
++        while (obj->rendering)
++            mp_cond_wait(&osd->wakeup, &osd->lock);
+         obj->sub = dec_sub;
+         obj->vo_change_id += 1;
+     }
+@@ -262,15 +309,15 @@ void osd_set_progbar(struct osd_state *osd, struct osd_progbar_state *s)
+ {
+     mp_mutex_lock(&osd->lock);
+     struct osd_object *osd_obj = osd->objs[OSDTYPE_OSD];
+-    osd_obj->progbar_state.type = s->type;
+-    osd_obj->progbar_state.value = s->value;
+-    osd_obj->progbar_state.num_stops = s->num_stops;
+-    MP_TARRAY_GROW(osd_obj, osd_obj->progbar_state.stops, s->num_stops);
+-    if (s->num_stops) {
+-        memcpy(osd_obj->progbar_state.stops, s->stops,
+-               sizeof(osd_obj->progbar_state.stops[0]) * s->num_stops);
+-    }
+-    osd_obj->osd_changed = true;
++    struct osd_progbar_state *bar = &osd_obj->staged_progbar_state;
++    bar->type = s->type;
++    bar->value = s->value;
++    bar->num_stops = s->num_stops;
++    MP_TARRAY_GROW(osd_obj, bar->stops, s->num_stops);
++    if (s->num_stops)
++        memcpy(bar->stops, s->stops, sizeof(bar->stops[0]) * s->num_stops);
++    osd_obj->staged_progbar = true;
++    osd_obj->state_id += 1;
+     osd->want_redraw_notification = true;
+     mp_mutex_unlock(&osd->lock);
+ }
+@@ -291,7 +338,6 @@ static void check_obj_resize(struct osd_state *osd, struct mp_osd_res res,
+ {
+     if (!osd_res_equals(res, obj->vo_res)) {
+         obj->vo_res = res;
+-        obj->osd_changed = true;
+         mp_client_broadcast_event_external(osd->global->client_api,
+                                            MP_EVENT_WIN_RESIZE, NULL);
+     }
+@@ -314,25 +360,246 @@ void osd_resize(struct osd_state *osd, struct mp_osd_res res)
+     mp_mutex_unlock(&osd->lock);
+ }
+ 
++static int shown_state(struct osd_object *obj)
++{
++    return obj->shown_id ? obj->shown_id : obj->state_id;
++}
++
++static struct osd_result *result_of(struct osd_object *obj, int id)
++{
++    return id <= shown_state(obj) ? &obj->result : &obj->next_result;
++}
++
++// Called locked. Whether what the request asks for is rendered.
++static bool has_result(struct osd_object *obj, struct osd_request *req)
++{
++    // A render without a time is not kept.
++    if (obj->is_sub) {
++        return !obj->sub || req->pts == MP_NOPTS_VALUE ||
++               sub_has_bitmaps(obj->sub, req->res, req->format, req->pts);
++    }
++    struct osd_result *r = result_of(obj, req->id);
++    // A newer state stands for the one asked for, a state can change faster
++    // than it is rendered.
++    return r->id >= req->id && r->format == req->format && osd_res_equals(r->res, req->res);
++}
++
++// Called locked. The libass state of the OSD and of the script overlays has
++// one user at a time.
++void osd_object_render_begin(struct osd_state *osd, struct osd_object *obj)
++{
++    while (obj->rendering)
++        mp_cond_wait(&osd->wakeup, &osd->lock);
++    obj->rendering += 1;
++}
++
++void osd_object_render_end(struct osd_state *osd, struct osd_object *obj)
++{
++    obj->rendering -= 1;
++    mp_cond_broadcast(&osd->wakeup);
++}
++
++// Called locked, see render_sub_object() for unlock.
++static void render_osd_object(struct osd_state *osd, struct osd_object *obj,
++                              struct osd_request *req, bool unlock)
++{
++    osd_object_render_begin(osd, obj);
++    // The tracks are built from the newest state of the script overlays. Of
++    // the OSD it is the state that the frame of the VO shows, unless the
++    // request is for a newer one, which is the staged text and bar.
++    bool staged = obj->type == OSDTYPE_OSD && req->id > obj->shown_id;
++    int id = obj->type == OSDTYPE_OSD && !staged ? obj->shown_id : obj->state_id;
++    bool changed = osd_object_prepare(osd, obj, &req->res, staged);
++    if (unlock)
++        mp_mutex_unlock(&osd->lock);
++
++    struct sub_bitmaps *imgs = osd_object_render(obj, &req->res, req->format, changed);
++
++    if (unlock)
++        mp_mutex_lock(&osd->lock);
++    if (imgs) {
++        obj->result_change_id += imgs->change_id;
++        imgs->change_id = obj->result_change_id;
++    }
++    struct osd_result *r = result_of(obj, id);
++    talloc_free(r->imgs);
++    *r = (struct osd_result){imgs, req->res, req->format, id};
++    osd_object_render_end(osd, obj);
++}
++
++// Called locked. A job releases the lock while it renders. A draw keeps it, so
++// that all its objects show the state of one point in time.
++static struct sub_bitmaps *render_sub_object(struct osd_state *osd, struct osd_object *obj,
++                                             struct mp_osd_res res, int format, double pts,
++                                             bool unlock)
++{
++    struct dec_sub *sub = obj->sub;
++    if (!sub)
++        return NULL;
++
++    obj->rendering += 1;
++    if (unlock)
++        mp_mutex_unlock(&osd->lock);
++
++    struct sub_bitmaps *imgs = sub_get_bitmaps(sub, res, format, pts);
++
++    if (unlock)
++        mp_mutex_lock(&osd->lock);
++    obj->rendering -= 1;
++    mp_cond_broadcast(&osd->wakeup);
++    return imgs;
++}
++
++// What the job renders next. A result that a draw waits for comes first.
++static bool next_request(struct osd_object *obj, struct osd_request *req)
++{
++    do {
++        if (obj->wanted) {
++            obj->wanted = false;
++            *req = obj->want;
++        } else if (obj->num_ahead) {
++            *req = obj->ahead[0];
++            MP_TARRAY_REMOVE_AT(obj->ahead, obj->num_ahead, 0);
++        } else {
++            return false;
++        }
++    } while (has_result(obj, req));
++    return true;
++}
++
++static void run_job(void *ptr)
++{
++    struct osd_object *obj = ptr;
++    struct osd_state *osd = obj->osd;
++    struct osd_request req;
++
++    mp_mutex_lock(&osd->lock);
++    while (next_request(obj, &req)) {
++        if (obj->is_sub)
++            talloc_free(render_sub_object(osd, obj, req.res, req.format, req.pts, true));
++        else
++            render_osd_object(osd, obj, &req, true);
++    }
++    obj->job = false;
++    mp_mutex_unlock(&osd->lock);
++}
++
++static bool queue_job(struct osd_state *osd, struct osd_object *obj)
++{
++    if (!obj->job && osd->opts->osd_thread)
++        obj->job = mp_thread_pool_queue(osd->pool, run_job, obj);
++    return obj->job;
++}
++
++// Called locked. Pre-render next frame if possible.
++void osd_object_render_ahead(struct osd_state *osd, struct osd_object *obj,
++                             double pts, double next_pts)
++{
++    struct osd_request req = {obj->vo_res, obj->vo_format, obj->state_id, pts};
++    struct osd_request next = req;
++    next.pts = next_pts;
++    if (has_result(obj, &req) && has_result(obj, &next))
++        return;
++    obj->vo_asked += 1;
++    if (!obj->vo_draws || !queue_job(osd, obj))
++        return;
++    obj->vo_draws -= 1;
++    obj->ahead[0] = req;
++    obj->ahead[1] = next;
++    obj->num_ahead = next_pts != MP_NOPTS_VALUE ? 2 : 1;
++}
++
++void osd_stage_frame(struct osd_state *osd, double pts, double next_pts)
++{
++    mp_mutex_lock(&osd->lock);
++    double force_video_pts = atomic_load(&osd->force_video_pts);
++    if (force_video_pts != MP_NOPTS_VALUE)
++        pts = next_pts = force_video_pts;
++    // A filter that draws the subtitles has drawn them for these frames.
++    if (!osd->render_subs_in_filter) {
++        osd_object_render_ahead(osd, osd->objs[OSDTYPE_SUB], pts, next_pts);
++        osd_object_render_ahead(osd, osd->objs[OSDTYPE_SUB2], pts, next_pts);
++    }
++    osd_object_render_ahead(osd, osd->objs[OSDTYPE_OSD], MP_NOPTS_VALUE, MP_NOPTS_VALUE);
++    struct osd_object *ext = osd->objs[OSDTYPE_EXTERNAL];
++    if (osd->opts->osd_thread)
++        ext->shown_id = ext->state_id;
++    mp_mutex_unlock(&osd->lock);
++}
++
++// Called locked. Render or return a result if available.
++static bool request_job(struct osd_state *osd, struct osd_object *obj,
++                        struct osd_request *req)
++{
++    if (has_result(obj, req))
++        return true;
++    // Drop late renders if the external overlay has been updated.
++    if (obj->type == OSDTYPE_EXTERNAL && obj->shown_id) {
++        obj->shown_id = 0;
++        take_next_result(obj);
++        if (has_result(obj, req))
++            return true;
++    }
++    if (queue_job(osd, obj)) {
++        obj->want = *req;
++        obj->wanted = true;
++    }
++    return false;
++}
++
++// Called locked. Without threads this returns at once and the caller renders.
++static void wait_job(struct osd_state *osd, struct osd_object *obj,
++                     struct osd_request *req)
++{
++    while (!request_job(osd, obj, req) && obj->job)
++        mp_cond_wait(&osd->wakeup, &osd->lock);
++}
++
++static int get_format(struct osd_state *osd, const bool formats[SUBBITMAP_COUNT])
++{
++    if (!formats[SUBBITMAP_LIBASS] || osd->opts->force_rgba_osd)
++        return SUBBITMAP_BGRA;
++    return SUBBITMAP_LIBASS;
++}
++
++static bool is_drawn(struct osd_state *osd, struct osd_object *obj, int draw_flags)
++{
++    // Object is drawn into the video frame itself; don't draw twice
++    if (osd->render_subs_in_filter && obj->is_sub &&
++        !(draw_flags & OSD_DRAW_SUB_FILTER))
++        return false;
++    if ((draw_flags & (OSD_DRAW_SUB_ONLY | OSD_DRAW_SUB_FILTER)) && !obj->is_sub)
++        return false;
++    if ((draw_flags & OSD_DRAW_OSD_ONLY) && obj->is_sub)
++        return false;
++    return true;
++}
++
+ static struct sub_bitmaps *render_object(struct osd_state *osd,
+                                          struct osd_object *obj,
+                                          struct mp_osd_res osdres, double video_pts,
+-                                         const bool sub_formats[SUBBITMAP_COUNT])
++                                         int format)
+ {
+-    int format = SUBBITMAP_LIBASS;
+-    if (!sub_formats[format] || osd->opts->force_rgba_osd)
+-        format = SUBBITMAP_BGRA;
+-
+     struct sub_bitmaps *res = NULL;
++    struct osd_request req = {osdres, format, shown_state(obj), video_pts};
++    if (obj->vo_prefetched_id)
++        req.id = obj->vo_prefetched_id;
++    obj->vo_prefetched_id = 0;
+ 
+     check_obj_resize(osd, osdres, obj);
+-
+-    if (obj->type == OSDTYPE_SUB) {
+-        if (obj->sub && sub_is_primary_visible(obj->sub))
+-            res = sub_get_bitmaps(obj->sub, obj->vo_res, format, video_pts);
+-    } else if (obj->type == OSDTYPE_SUB2) {
+-        if (obj->sub && sub_is_secondary_visible(obj->sub))
+-            res = sub_get_bitmaps(obj->sub, obj->vo_res, format, video_pts);
++    obj->vo_format = format;
++    // A draw pays for one render ahead, unless the object changed more than
++    // once since the draw before and this draw does not find its result. It
++    // changes faster than it is drawn then, and a render ahead would only be
++    // in the way of the one a draw asks for. Two can be paid for, the player
++    // is up to a frame ahead of the draws.
++    if (obj->vo_asked < 2 || has_result(obj, &req))
++        obj->vo_draws = MPMIN(obj->vo_draws + 1, 2);
++    obj->vo_asked = 0;
++
++    if (obj->is_sub) {
++        wait_job(osd, obj, &req);
++        res = render_sub_object(osd, obj, osdres, format, video_pts, false);
+     } else if (obj->type == OSDTYPE_EXTERNAL2 ||
+                obj->type == OSDTYPE_DISC_MENU) {
+         if (obj->image_overlay && obj->image_overlay->format) {
+@@ -340,7 +607,10 @@ static struct sub_bitmaps *render_object(struct osd_state *osd,
+             obj->image_overlay->change_id = 0;
+         }
+     } else {
+-        res = osd_object_get_bitmaps(osd, obj, format);
++        wait_job(osd, obj, &req);
++        if (!has_result(obj, &req))
++            render_osd_object(osd, obj, &req, false);
++        res = sub_bitmaps_copy(NULL, obj->result.imgs);
+     }
+ 
+     if (obj->vo_had_output != !!res) {
+@@ -349,7 +619,12 @@ static struct sub_bitmaps *render_object(struct osd_state *osd,
+     }
+ 
+     if (res) {
+-        obj->vo_change_id += res->change_id;
++        if (obj->type == OSDTYPE_EXTERNAL2 || obj->type == OSDTYPE_DISC_MENU) {
++            obj->vo_change_id += res->change_id;
++        } else {
++            obj->vo_change_id += res->change_id != obj->last_change_id;
++            obj->last_change_id = res->change_id;
++        }
+ 
+         res->render_index = obj->type;
+         res->change_id = obj->vo_change_id;
+@@ -379,26 +654,19 @@ struct sub_bitmap_list *osd_render(struct osd_state *osd, struct mp_osd_res res,
+     if (force_video_pts != MP_NOPTS_VALUE)
+         video_pts = force_video_pts;
+ 
+-    if (draw_flags & OSD_DRAW_SUB_FILTER)
+-        draw_flags |= OSD_DRAW_SUB_ONLY;
++    int format = get_format(osd, formats);
+ 
+     for (int n = 0; n < MAX_OSD_PARTS; n++) {
+         struct osd_object *obj = osd->objs[n];
+ 
+-        // Object is drawn into the video frame itself; don't draw twice
+-        if (osd->render_subs_in_filter && obj->is_sub &&
+-            !(draw_flags & OSD_DRAW_SUB_FILTER))
+-            continue;
+-        if ((draw_flags & OSD_DRAW_SUB_ONLY) && !obj->is_sub)
+-            continue;
+-        if ((draw_flags & OSD_DRAW_OSD_ONLY) && obj->is_sub)
++        if (!is_drawn(osd, obj, draw_flags))
+             continue;
+ 
+         char *stat_type_render = obj->is_sub ? "sub-render" : "osd-render";
+         stats_time_start(osd->stats, stat_type_render);
+ 
+         struct sub_bitmaps *imgs =
+-            render_object(osd, obj, res, video_pts, formats);
++            render_object(osd, obj, res, video_pts, format);
+ 
+         stats_time_end(osd->stats, stat_type_render);
+ 
+@@ -427,6 +695,39 @@ struct sub_bitmap_list *osd_render(struct osd_state *osd, struct mp_osd_res res,
+     return list;
+ }
+ 
++bool osd_prefetch(struct osd_state *osd, struct mp_osd_res res,
++                  double video_pts, int draw_flags,
++                  const bool formats[SUBBITMAP_COUNT])
++{
++    mp_mutex_lock(&osd->lock);
++
++    double force_video_pts = atomic_load(&osd->force_video_pts);
++    if (force_video_pts != MP_NOPTS_VALUE)
++        video_pts = force_video_pts;
++
++    int format = get_format(osd, formats);
++    bool ready = true;
++
++    for (int n = 0; n < MAX_OSD_PARTS; n++) {
++        struct osd_object *obj = osd->objs[n];
++
++        if (!is_drawn(osd, obj, draw_flags))
++            continue;
++        // The image overlays are not rendered.
++        if (obj->type == OSDTYPE_EXTERNAL2 || obj->type == OSDTYPE_DISC_MENU)
++            continue;
++
++        struct osd_request req = {res, format, shown_state(obj), video_pts};
++        ready &= request_job(osd, obj, &req);
++        // Without threads the draw renders what is the newest state then.
++        if (osd->opts->osd_thread)
++            obj->vo_prefetched_id = req.id;
++    }
++
++    mp_mutex_unlock(&osd->lock);
++    return ready;
++}
++
+ // Warning: this function should be considered legacy. Use osd_render() instead.
+ void osd_draw(struct osd_state *osd, struct mp_osd_res res,
+               double video_pts, int draw_flags,
+@@ -507,7 +808,7 @@ struct mp_osd_res osd_res_from_image_params(const struct mp_image_params *p)
+ void osd_changed(struct osd_state *osd)
+ {
+     mp_mutex_lock(&osd->lock);
+-    osd->objs[OSDTYPE_OSD]->osd_changed = true;
++    osd->objs[OSDTYPE_OSD]->state_id += 1;
+     osd->want_redraw_notification = true;
+     // Done here for a lack of a better place.
+     m_config_cache_update(osd->opts_cache);
+diff --git a/sub/osd.h b/sub/osd.h
+index b62836e51..c0481144a 100644
+--- a/sub/osd.h
++++ b/sub/osd.h
+@@ -203,6 +203,8 @@ void osd_free(struct osd_state *osd);
+ 
+ bool osd_query_and_reset_want_redraw(struct osd_state *osd);
+ 
++void osd_stage_frame(struct osd_state *osd, double pts, double next_pts);
++void osd_take_staged(struct osd_state *osd);
+ void osd_set_text(struct osd_state *osd, const char *text);
+ void osd_set_sub(struct osd_state *osd, int index, struct dec_sub *dec_sub);
+ 
+@@ -235,6 +237,9 @@ void osd_draw(struct osd_state *osd, struct mp_osd_res res,
+ struct sub_bitmap_list *osd_render(struct osd_state *osd, struct mp_osd_res res,
+                                    double video_pts, int draw_flags,
+                                    const bool formats[SUBBITMAP_COUNT]);
++bool osd_prefetch(struct osd_state *osd, struct mp_osd_res res,
++                  double video_pts, int draw_flags,
++                  const bool formats[SUBBITMAP_COUNT]);
+ 
+ struct mp_image;
+ void osd_draw_on_image(struct osd_state *osd, struct mp_osd_res res,
+diff --git a/sub/osd_libass.c b/sub/osd_libass.c
+index 7b0850954..0b85c53e2 100644
+--- a/sub/osd_libass.c
++++ b/sub/osd_libass.c
+@@ -99,8 +99,6 @@ static void update_playres(struct ass_state *ass, struct mp_osd_res *vo_res)
+     int old_res_x = track->PlayResX;
+     int old_res_y = track->PlayResY;
+ 
+-    ass->vo_res = *vo_res;
+-
+     double aspect = 1.0 * vo_res->w / MPMAX(vo_res->h, 1);
+     if (vo_res->display_par > 0)
+         aspect = aspect / vo_res->display_par;
+@@ -114,7 +112,7 @@ static void update_playres(struct ass_state *ass, struct mp_osd_res *vo_res)
+         ass_set_frame_size(ass->render, 1, 1);
+ }
+ 
+-static void create_ass_track(struct osd_state *osd, struct osd_object *obj,
++static void create_ass_track(struct osd_state *osd, struct mp_osd_res *res,
+                              struct ass_state *ass)
+ {
+     create_ass_renderer(osd, ass);
+@@ -137,7 +135,7 @@ static void create_ass_track(struct osd_state *osd, struct osd_object *obj,
+     ass_configure_prune(track, opts->osd_ass_prune_delay * 1000.0);
+ #endif
+     ass_set_cache_limits(ass->render, opts->osd_glyph_limit, opts->osd_bitmap_max_size);
+-    update_playres(ass, &obj->vo_res);
++    update_playres(ass, res);
+ }
+ 
+ static int find_style(ASS_Track *track, const char *name, int def)
+@@ -191,6 +189,7 @@ static void clear_ass(struct ass_state *ass)
+ {
+     if (ass->track)
+         ass_flush_events(ass->track);
++    ass->imgs_valid = false;
+ }
+ 
+ void osd_get_function_sym(char *buffer, size_t buffer_size, int osd_function)
+@@ -263,42 +262,42 @@ static ASS_Event *add_osd_ass_event_escaped(ASS_Track *track, const char *style,
+     return e;
+ }
+ 
+-static ASS_Style *prepare_osd_ass(struct osd_state *osd, struct osd_object *obj)
++static void set_osd_style(struct osd_state *osd, struct mp_osd_res *res,
++                          ASS_Style *style)
+ {
+     struct mp_osd_render_opts *opts = osd->opts;
+ 
+-    create_ass_track(osd, obj, &obj->ass);
+-
+     struct osd_style_opts font = *opts->osd_style;
+     font.font_size *= opts->osd_scale;
+ 
+-    double playresy = obj->ass.track->PlayResY;
++    double playresy = MP_ASS_FONT_PLAYRESY;
+     // Compensate for libass and mp_ass_set_style scaling the font etc.
+-    if (!opts->osd_scale_by_window && obj->vo_res.h)
+-        playresy *= 720.0 / obj->vo_res.h;
++    if (!opts->osd_scale_by_window && res->h)
++        playresy *= 720.0 / res->h;
+ 
+-    ASS_Style *style = get_style(&obj->ass, "OSD");
+     mp_ass_set_style(style, playresy, &font);
+-    return style;
+ }
+ 
+-static void update_osd_text(struct osd_state *osd, struct osd_object *obj)
++static void update_osd_text(struct osd_state *osd, struct osd_object *obj,
++                            struct mp_osd_res *res, const char *text)
+ {
+ 
+-    if (!obj->text[0])
++    if (!text[0])
+         return;
+ 
+-    prepare_osd_ass(osd, obj);
+-    add_osd_ass_event_escaped(obj->ass.track, "OSD", obj->text);
++    create_ass_track(osd, res, &obj->ass);
++    set_osd_style(osd, res, get_style(&obj->ass, "OSD"));
++    add_osd_ass_event_escaped(obj->ass.track, "OSD", text);
+ }
+ 
+ void osd_get_text_size(struct osd_state *osd, int *out_screen_h, int *out_font_h)
+ {
+     mp_mutex_lock(&osd->lock);
+-    struct osd_object *obj = osd->objs[OSDTYPE_OSD];
+-    ASS_Style *style = prepare_osd_ass(osd, obj);
+-    *out_screen_h = obj->ass.track->PlayResY - style->MarginV;
+-    *out_font_h = style->FontSize;
++    ASS_Style style = {0};
++    set_osd_style(osd, &osd->objs[OSDTYPE_OSD]->vo_res, &style);
++    *out_screen_h = MP_ASS_FONT_PLAYRESY - style.MarginV;
++    *out_font_h = style.FontSize;
++    free(style.FontName);
+     mp_mutex_unlock(&osd->lock);
+ }
+ 
+@@ -377,13 +376,14 @@ static void ass_draw_reset(struct ass_draw *d)
+ }
+ 
+ static void get_osd_bar_box(struct osd_state *osd, struct osd_object *obj,
++                            struct mp_osd_res *res,
+                             float *o_x, float *o_y, float *o_w, float *o_h,
+                             float *o_border)
+ {
+     struct mp_osd_render_opts *opts = osd->opts;
+     struct osd_bar_style_opts *bar_opts = opts->osd_bar_style;
+ 
+-    create_ass_track(osd, obj, &obj->ass);
++    create_ass_track(osd, res, &obj->ass);
+     ASS_Track *track = obj->ass.track;
+ 
+     ASS_Style *style = get_style(&obj->ass, "progbar");
+@@ -415,13 +415,14 @@ static void get_osd_bar_box(struct osd_state *osd, struct osd_object *obj,
+     *o_y = get_align(bar_opts->align_y, track->PlayResY, *o_h, *o_border);
+ }
+ 
+-static void update_progbar(struct osd_state *osd, struct osd_object *obj)
++static void update_progbar(struct osd_state *osd, struct osd_object *obj,
++                           struct mp_osd_res *res, struct osd_progbar_state *bar)
+ {
+-    if (obj->progbar_state.type < 0)
++    if (bar->type < 0)
+         return;
+ 
+     float px, py, width, height, border;
+-    get_osd_bar_box(osd, obj, &px, &py, &width, &height, &border);
++    get_osd_bar_box(osd, obj, res, &px, &py, &width, &height, &border);
+ 
+     ASS_Track *track = obj->ass.track;
+ 
+@@ -430,13 +431,13 @@ static void update_progbar(struct osd_state *osd, struct osd_object *obj)
+ 
+     bstr buf = bstr0(talloc_asprintf(NULL, "{\\an6\\pos(%f,%f)}", sx, sy));
+ 
+-    if (obj->progbar_state.type == 0 || obj->progbar_state.type >= 256) {
++    if (bar->type == 0 || bar->type >= 256) {
+         // no sym
+-    } else if (obj->progbar_state.type >= 32) {
+-        mp_append_utf8_bstr(NULL, &buf, obj->progbar_state.type);
++    } else if (bar->type >= 32) {
++        mp_append_utf8_bstr(NULL, &buf, bar->type);
+     } else {
+         bstr_xappend(NULL, &buf, bstr0(ASS_USE_OSD_FONT));
+-        mp_append_utf8_bstr(NULL, &buf, OSD_CODEPOINTS + obj->progbar_state.type);
++        mp_append_utf8_bstr(NULL, &buf, OSD_CODEPOINTS + bar->type);
+         bstr_xappend(NULL, &buf, bstr0("{\\r}"));
+     }
+ 
+@@ -463,7 +464,7 @@ static void update_progbar(struct osd_state *osd, struct osd_object *obj)
+     // filled area
+     d->text = talloc_asprintf_append(d->text, "{\\bord0\\pos(%f,%f)}", px, py);
+     ass_draw_start(d);
+-    float pos = obj->progbar_state.value * width - border / 2;
++    float pos = bar->value * width - border / 2;
+     ass_draw_rect_cw(d, 0, 0, pos, height);
+     ass_draw_stop(d);
+     add_osd_ass_event(track, "progbar", bstr0(d->text));
+@@ -491,8 +492,8 @@ static void update_progbar(struct osd_state *osd, struct osd_object *obj)
+     struct osd_bar_style_opts *bar_opts = osd->opts->osd_bar_style;
+     // chapter marks
+     if (bar_opts->marker_style) {
+-        for (int n = 0; n < obj->progbar_state.num_stops; n++) {
+-            float s = obj->progbar_state.stops[n] * width;
++        for (int n = 0; n < bar->num_stops; n++) {
++            float s = bar->stops[n] * width;
+             float size = MPMAX(border * bar_opts->marker_scale,
+                                bar_opts->marker_min_size);
+ 
+@@ -517,21 +518,22 @@ static void update_progbar(struct osd_state *osd, struct osd_object *obj)
+     ass_draw_reset(d);
+ }
+ 
+-static void update_osd(struct osd_state *osd, struct osd_object *obj)
++static void update_osd(struct osd_state *osd, struct osd_object *obj,
++                       struct mp_osd_res *res, bool staged)
+ {
+-    obj->osd_changed = false;
+     clear_ass(&obj->ass);
+-    update_osd_text(osd, obj);
+-    update_progbar(osd, obj);
++    update_osd_text(osd, obj, res, staged && obj->staged_text ? obj->staged_text : obj->text);
++    update_progbar(osd, obj, res, staged && obj->staged_progbar ? &obj->staged_progbar_state
++                                                                 : &obj->progbar_state);
+ }
+ 
+-static void update_external(struct osd_state *osd, struct osd_object *obj,
++static void update_external(struct osd_state *osd, struct mp_osd_res *res,
+                             struct osd_external *ext)
+ {
+     bstr t = bstr0(ext->ov.data);
+     ext->ass.res_x = ext->ov.res_x;
+     ext->ass.res_y = ext->ov.res_y;
+-    create_ass_track(osd, obj, &ext->ass);
++    create_ass_track(osd, res, &ext->ass);
+ 
+     clear_ass(&ext->ass);
+ 
+@@ -550,6 +552,14 @@ static void update_external(struct osd_state *osd, struct osd_object *obj,
+     }
+ }
+ 
++static void overlays_changed(struct osd_state *osd, struct osd_object *obj)
++{
++    obj->changed = true;
++    obj->state_id += 1;
++    osd->want_redraw_notification = true;
++    osd_object_render_ahead(osd, obj, MP_NOPTS_VALUE, MP_NOPTS_VALUE);
++}
++
+ static int cmp_zorder(const void *pa, const void *pb)
+ {
+     const struct osd_external *a = *(struct osd_external **)pa;
+@@ -586,20 +596,20 @@ void osd_set_external(struct osd_state *osd, struct osd_external_ass *ov)
+     struct osd_external *entry = obj->externals[index];
+ 
+     if (!ov->format) {
+-        if (!entry->ov.hidden) {
+-            obj->changed = true;
+-            osd->want_redraw_notification = true;
+-        }
+-        destroy_external(entry);
++        if (!entry->ov.hidden)
++            overlays_changed(osd, obj);
+         MP_TARRAY_REMOVE_AT(obj->externals, obj->num_externals, index);
++        // A render that is under way may use its track.
++        osd_object_render_begin(osd, obj);
++        destroy_external(entry);
++        osd_object_render_end(osd, obj);
+         goto done;
+     }
+ 
+-    if (!entry->ov.hidden || !ov->hidden) {
+-        obj->changed = true;
+-        osd->want_redraw_notification = true;
+-    }
++    if (!entry->ov.hidden || !ov->hidden)
++        overlays_changed(osd, obj);
+ 
++    entry->update = true;
+     entry->ov.format = ov->format;
+     if (!entry->ov.data)
+         entry->ov.data = talloc_strdup(entry, "");
+@@ -611,15 +621,16 @@ void osd_set_external(struct osd_state *osd, struct osd_external_ass *ov)
+     entry->ov.z = ov->z;
+     entry->ov.hidden = ov->hidden;
+ 
+-    update_external(osd, obj, entry);
+-
+     if (zorder_changed) {
+         qsort(obj->externals, obj->num_externals, sizeof(obj->externals[0]),
+               cmp_zorder);
+     }
+ 
+     if (ov->out_rc) {
+-        struct mp_osd_res vo_res = entry->ass.vo_res;
++        // The bounds are rendered here, with the track that a render of the
++        // overlays uses as well. That render may have built it already.
++        osd_object_render_begin(osd, obj);
++        struct mp_osd_res vo_res = obj->vo_res;
+         // Defined fallback if VO has not drawn this yet
+         if (vo_res.w < 1 || vo_res.h < 1) {
+             vo_res = (struct mp_osd_res){
+@@ -634,10 +645,19 @@ void osd_set_external(struct osd_state *osd, struct osd_external_ass *ov)
+                 vo_res.h = 720;
+         }
+ 
++        if (entry->update) {
++            update_external(osd, &vo_res, entry);
++            entry->update = false;
++        }
++        mp_mutex_unlock(&osd->lock);
++
+         ASS_Image *img_list = NULL;
+         append_ass(&entry->ass, &vo_res, &img_list, NULL);
+ 
+         mp_ass_get_bb(img_list, entry->ass.track, &vo_res, ov->out_rc);
++
++        mp_mutex_lock(&osd->lock);
++        osd_object_render_end(osd, obj);
+     }
+ 
+ done:
+@@ -651,10 +671,14 @@ void osd_set_external_remove_owner(struct osd_state *osd, void *owner)
+     for (int n = obj->num_externals - 1; n >= 0; n--) {
+         struct osd_external *e = obj->externals[n];
+         if (e->ov.owner == owner) {
+-            destroy_external(e);
+             MP_TARRAY_REMOVE_AT(obj->externals, obj->num_externals, n);
+-            obj->changed = true;
+-            osd->want_redraw_notification = true;
++            overlays_changed(osd, obj);
++            // A render that is under way may use its track. The list can
++            // change while this waits for it.
++            osd_object_render_begin(osd, obj);
++            destroy_external(e);
++            osd_object_render_end(osd, obj);
++            n = obj->num_externals;
+         }
+     }
+     mp_mutex_unlock(&osd->lock);
+@@ -668,15 +692,21 @@ static void append_ass(struct ass_state *ass, struct mp_osd_res *res,
+         return;
+     }
+ 
+-    update_playres(ass, res);
++    if (!ass->imgs_valid || !osd_res_equals(ass->imgs_res, *res)) {
++        update_playres(ass, res);
++
++        ass_set_frame_size(ass->render, res->w, res->h);
++        ass_set_pixel_aspect(ass->render, res->display_par);
+ 
+-    ass_set_frame_size(ass->render, res->w, res->h);
+-    ass_set_pixel_aspect(ass->render, res->display_par);
++        int ass_changed;
++        ass->imgs = ass_render_frame(ass->render, ass->track, 0, &ass_changed);
++        ass->imgs_res = *res;
++        ass->imgs_valid = true;
+ 
+-    int ass_changed;
+-    *img_list = ass_render_frame(ass->render, ass->track, 0, &ass_changed);
++        ass->changed |= ass_changed;
++    }
+ 
+-    ass->changed |= ass_changed;
++    *img_list = ass->imgs;
+ 
+     if (changed) {
+         *changed |= ass->changed;
+@@ -684,40 +714,49 @@ static void append_ass(struct ass_state *ass, struct mp_osd_res *res,
+     }
+ }
+ 
+-struct sub_bitmaps *osd_object_get_bitmaps(struct osd_state *osd,
+-                                           struct osd_object *obj, int format)
++// Called locked by the thread that renders the object. staged selects the
++// staged OSD text and bar. Returns whether the images to pack changed in a way
++// libass does not tell.
++bool osd_object_prepare(struct osd_state *osd, struct osd_object *obj,
++                        struct mp_osd_res *res, bool staged)
+ {
+-    if (obj->type == OSDTYPE_OSD) {
+-        if (obj->osd_changed) {
+-            update_osd(osd, obj);
+-        } else {
+-            mp_require(obj->sub_packer);
+-            goto done;
+-        }
+-    }
++    if (obj->type == OSDTYPE_OSD)
++        update_osd(osd, obj, res, staged);
+ 
+     if (!obj->sub_packer)
+         obj->sub_packer = mp_sub_packer_alloc(obj);
+ 
+-    MP_TARRAY_GROW(obj, obj->ass_imgs, obj->num_externals + 1);
+-
+-    append_ass(&obj->ass, &obj->vo_res, &obj->ass_imgs[0], &obj->changed);
++    obj->num_ass_states = 0;
++    MP_TARRAY_APPEND(obj, obj->ass_states, obj->num_ass_states, &obj->ass);
+     for (int n = 0; n < obj->num_externals; n++) {
+-        if (obj->externals[n]->ov.hidden) {
+-            update_playres(&obj->externals[n]->ass, &obj->vo_res);
+-            obj->ass_imgs[n + 1] = NULL;
++        struct osd_external *ext = obj->externals[n];
++        if (ext->update) {
++            update_external(osd, res, ext);
++            ext->update = false;
++        }
++        if (ext->ov.hidden) {
++            update_playres(&ext->ass, res);
+         } else {
+-            append_ass(&obj->externals[n]->ass, &obj->vo_res,
+-                       &obj->ass_imgs[n + 1], &obj->changed);
++            MP_TARRAY_APPEND(obj, obj->ass_states, obj->num_ass_states, &ext->ass);
+         }
+     }
++    MP_TARRAY_GROW(obj, obj->ass_imgs, obj->num_ass_states);
+ 
+-done:;
+-    struct sub_bitmaps out_imgs = {0};
+-    mp_sub_packer_pack_ass(obj->sub_packer, obj->ass_imgs, obj->num_externals + 1,
+-                       obj->changed, false, format, &out_imgs);
+-
++    bool changed = obj->changed;
+     obj->changed = false;
++    return changed;
++}
++
++// Called by the thread that renders the object, which needs no lock for it.
++struct sub_bitmaps *osd_object_render(struct osd_object *obj, struct mp_osd_res *res,
++                                      int format, bool changed)
++{
++    for (int n = 0; n < obj->num_ass_states; n++)
++        append_ass(obj->ass_states[n], res, &obj->ass_imgs[n], &changed);
++
++    struct sub_bitmaps out_imgs = {0};
++    mp_sub_packer_pack_ass(obj->sub_packer, obj->ass_imgs, obj->num_ass_states,
++                           changed, false, format, &out_imgs);
+ 
+     return sub_bitmaps_copy(&obj->copy_cache, &out_imgs);
+ }
+diff --git a/sub/osd_state.h b/sub/osd_state.h
+index 57bd565c6..b8a9b7d25 100644
+--- a/sub/osd_state.h
++++ b/sub/osd_state.h
+@@ -27,17 +27,38 @@ struct ass_state {
+     struct ass_library *library;
+     int res_x, res_y;
+     bool changed;
+-    struct mp_osd_res vo_res; // last known value
++    // The rendered track, until its events change
++    struct ass_image *imgs;
++    struct mp_osd_res imgs_res;
++    bool imgs_valid;
++};
++
++// A kept render of a state of the OSD or of the script overlays
++struct osd_result {
++    struct sub_bitmaps *imgs;
++    struct mp_osd_res res;
++    int format;
++    int id;
++};
++
++struct osd_request {
++    struct mp_osd_res res;
++    int format;
++    int id;     // state of the OSD or of the script overlays
++    double pts; // of the video frame, for the subtitles
+ };
+ 
+ struct osd_object {
++    struct osd_state *osd;
+     int type; // OSDTYPE_*
+     bool is_sub;
+ 
+     // OSDTYPE_OSD
+-    bool osd_changed;
+     char *text;
+     struct osd_progbar_state progbar_state;
++    char *staged_text;
++    bool staged_progbar;
++    struct osd_progbar_state staged_progbar_state;
+ 
+     // OSDTYPE_SUB/OSDTYPE_SUB2
+     struct dec_sub *sub;
+@@ -49,26 +70,50 @@ struct osd_object {
+     // OSDTYPE_EXTERNAL2 / OSDTYPE_DISC_MENU
+     struct sub_bitmaps *image_overlay;
+ 
++    // OSDTYPE_OSD / OSDTYPE_EXTERNAL
++    int state_id;
++    int shown_id;
++    struct osd_result result, next_result;
++    int result_change_id;
++
++    int rendering;  // Number of threads that render the object
++    bool job;       // The job that renders the object is queued or running
++    bool wanted;    // A draw asked for want, the job renders it next
++    struct osd_request want;
++    struct osd_request ahead[2];    // What the job renders for the next frames
++    int num_ahead;
++
+     // VO cache state
+     int vo_change_id;
++    int last_change_id;
+     struct mp_osd_res vo_res;
++    int vo_format;
+     bool vo_had_output;
++    int vo_draws;   // Draws that nothing was rendered ahead for yet, 2 at most
++    int vo_asked;   // Renders ahead that were asked for since the last draw
++    int vo_prefetched_id;   // State osd_prefetch() asked for, for the draw after it
+ 
+     // Internally used by osd_libass.c
+     bool changed;
+     struct ass_state ass;
+     struct mp_sub_packer *sub_packer;
+     struct sub_bitmap_copy_cache *copy_cache;
++    // The tracks of a render and their images
++    struct ass_state **ass_states;
+     struct ass_image **ass_imgs;
++    int num_ass_states;
+ };
+ 
+ struct osd_external {
+     struct osd_external_ass ov;
++    bool update;
+     struct ass_state ass;
+ };
+ 
+ struct osd_state {
+     mp_mutex lock;
++    mp_cond wakeup; // A render of an object is done.
++    struct mp_thread_pool *pool;
+ 
+     struct osd_object *objs[MAX_OSD_PARTS];
+ 
+@@ -88,8 +133,15 @@ struct osd_state {
+ };
+ 
+ // defined in osd_libass.c
+-struct sub_bitmaps *osd_object_get_bitmaps(struct osd_state *osd,
+-                                           struct osd_object *obj, int format);
++bool osd_object_prepare(struct osd_state *osd, struct osd_object *obj,
++                        struct mp_osd_res *res, bool staged);
++struct sub_bitmaps *osd_object_render(struct osd_object *obj, struct mp_osd_res *res,
++                                      int format, bool changed);
+ void osd_destroy_backend(struct osd_state *osd);
+ 
++void osd_object_render_begin(struct osd_state *osd, struct osd_object *obj);
++void osd_object_render_end(struct osd_state *osd, struct osd_object *obj);
++void osd_object_render_ahead(struct osd_state *osd, struct osd_object *obj,
++                             double pts, double next_pts);
++
+ #endif
+diff --git a/sub/packer.c b/sub/packer.c
+index bebb4561f..3050a5e94 100644
+--- a/sub/packer.c
++++ b/sub/packer.c
+@@ -36,10 +36,12 @@
+ #include "osd.h"
+ #include "video/out/bitmap_packer.h"
+ #include "video/mp_image.h"
++#include "video/mp_image_pool.h"
+ 
+ struct mp_sub_packer {
+     struct sub_bitmap *cached_parts; // only for the array memory
+     struct sub_bitmap *cached_subrandr_images;
++    struct mp_image_pool *pool;
+     struct mp_image *cached_img;
+     struct sub_bitmaps cached_subs;
+     bool cached_subs_valid;
+@@ -53,6 +55,7 @@ struct mp_sub_packer *mp_sub_packer_alloc(void *ta_parent)
+     struct mp_sub_packer *p = talloc_zero(ta_parent, struct mp_sub_packer);
+     p->packer = talloc_zero(p, struct bitmap_packer);
+     p->packer->padding = 1; // assume bilinear sampling
++    p->pool = mp_image_pool_new(p);
+     return p;
+ }
+ 
+@@ -72,23 +75,13 @@ static bool pack(struct mp_sub_packer *p, struct sub_bitmaps *res, int imgfmt)
+     res->packed_w = bb[1].x;
+     res->packed_h = bb[1].y;
+ 
+-    if (!p->cached_img || p->cached_img->w < res->packed_w ||
+-                          p->cached_img->h < res->packed_h ||
+-                          p->cached_img->imgfmt != imgfmt)
+-    {
+-        talloc_free(p->cached_img);
+-        p->cached_img = mp_image_alloc(imgfmt, p->packer->w, p->packer->h);
+-        if (!p->cached_img) {
+-            packer_reset(p->packer);
+-            return false;
+-        }
+-        talloc_steal(p, p->cached_img);
+-    }
+-
+-    if (!mp_image_make_writeable(p->cached_img)) {
++    talloc_free(p->cached_img);
++    p->cached_img = mp_image_pool_get(p->pool, imgfmt, p->packer->w, p->packer->h);
++    if (!p->cached_img) {
+         packer_reset(p->packer);
+         return false;
+     }
++    talloc_steal(p, p->cached_img);
+ 
+     res->packed = p->cached_img;
+ 
+@@ -163,6 +156,13 @@ static void draw_ass_rgba(unsigned char *src, int src_w, int src_h,
+     dst += dst_y * dst_stride + dst_x * 4;
+ 
+     for (int y = 0; y < src_h; y++, dst += dst_stride, src += src_stride) {
++        // Rows without coverage leave the destination as it is.
++        unsigned char coverage = 0;
++        for (int x = 0; x < src_w; x++)
++            coverage |= src[x];
++        if (!coverage)
++            continue;
++
+         uint32_t *dstrow = (uint32_t *) dst;
+         for (int x = 0; x < src_w; x++) {
+             const unsigned int v = src[x];
+@@ -311,12 +311,10 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
+         }
+     }
+ 
+-    bool r = false;
+-    if (format == SUBBITMAP_BGRA) {
++    // Images that don't fit into one atlas are blended into RGBA regions.
++    bool r = format == SUBBITMAP_LIBASS && pack_libass(p, &res);
++    if (!r)
+         r = pack_rgba(p, &res);
+-    } else {
+-        r = pack_libass(p, &res);
+-    }
+ 
+     if (!r)
+         return;
+diff --git a/sub/sd.h b/sub/sd.h
+index d7cea2652..e8c7e1839 100644
+--- a/sub/sd.h
++++ b/sub/sd.h
+@@ -40,7 +40,9 @@ struct sd_functions {
+     const char *name;
+     bool accept_packets_in_advance;
+     int  (*init)(struct sd *sd);
+-    void (*decode)(struct sd *sd, struct demux_packet *packet);
++    // Returns the subtitle time from which on the packet may change what is
++    // shown, INFINITY if it changes nothing. MP_NOPTS_VALUE, which mean unknown.
++    double (*decode)(struct sd *sd, struct demux_packet *packet);
+     void (*reset)(struct sd *sd);
+     void (*select)(struct sd *sd, bool selected);
+     void (*uninit)(struct sd *sd);
+@@ -50,6 +52,7 @@ struct sd_functions {
+ 
+     struct sub_bitmaps *(*get_bitmaps)(struct sd *sd, struct mp_osd_res dim,
+                                        int format, double pts);
++    double (*get_bitmaps_end)(struct sd *sd, double pts);
+     char *(*get_text)(struct sd *sd, double pts, enum sd_text_type type);
+     struct sd_times (*get_times)(struct sd *sd, double pts);
+     struct sub_lines *(*get_lines)(struct sd *sd);
+diff --git a/sub/sd_ass.c b/sub/sd_ass.c
+index c329b6169..cdf796229 100644
+--- a/sub/sd_ass.c
++++ b/sub/sd_ass.c
+@@ -464,7 +464,7 @@ static bool check_packet_seen(struct sd *sd, struct demux_packet *packet)
+ 
+ #define UNKNOWN_DURATION (INT_MAX / 1000)
+ 
+-static void decode(struct sd *sd, struct demux_packet *packet)
++static double decode(struct sd *sd, struct demux_packet *packet)
+ {
+     struct sd_ass_priv *ctx = sd->priv;
+     ASS_Track *track = ctx->ass_track;
+@@ -473,7 +473,7 @@ static void decode(struct sd *sd, struct demux_packet *packet)
+ 
+     if (ctx->converter) {
+         if (!sd->opts->sub_clear_on_seek && check_packet_seen(sd, packet))
+-            return;
++            return INFINITY;
+ 
+         double sub_pts = 0;
+         double sub_duration = 0;
+@@ -515,6 +515,7 @@ static void decode(struct sd *sd, struct demux_packet *packet)
+         packet->seen = check_packet_seen(sd, packet);
+         filter_and_add(sd, packet);
+     }
++    return packet->pts;
+ }
+ 
+ // Calculate the height used for scaling subtitle text size so --sub-scale-with-window
+@@ -803,6 +804,30 @@ done:
+     return res;
+ }
+ 
++static double get_bitmaps_end(struct sd *sd, double pts)
++{
++    struct sd_ass_priv *ctx = sd->priv;
++    ASS_Track *track = ctx->ass_track;
++    // The timing fixes move the time in gaps and overlaps of events.
++    if (sd->opts->sub_fix_timing)
++        return pts;
++
++    long long ts = find_timestamp(sd, pts);
++    long long end = LLONG_MAX;
++    for (int n = 0; n < track->n_events; n++) {
++        ASS_Event *event = &track->events[n];
++        if (event->Start > ts) {
++            end = MPMIN(end, event->Start);
++        } else if (ts < event->Start + event->Duration) {
++            if ((event->Effect && event->Effect[0]) || is_animated(event->Text))
++                return pts;
++            end = MPMIN(end, event->Start + event->Duration);
++        }
++    }
++    // find_timestamp() rounds down.
++    return end == LLONG_MAX ? INFINITY : MPMAX(pts, (end - 0.5) / 1000);
++}
++
+ #define MAX_BUF_SIZE 1024 * 1024
+ #define MIN_EXPAND_SIZE 4096
+ 
+@@ -1119,6 +1144,7 @@ const struct sd_functions sd_ass = {
+     .init = init,
+     .decode = decode,
+     .get_bitmaps = get_bitmaps,
++    .get_bitmaps_end = get_bitmaps_end,
+     .get_text = get_text,
+     .get_times = get_times,
+     .get_lines = get_lines,
+diff --git a/sub/sd_lavc.c b/sub/sd_lavc.c
+index ce9416e8d..40054da35 100644
+--- a/sub/sd_lavc.c
++++ b/sub/sd_lavc.c
+@@ -365,7 +365,7 @@ static void rerender_queued_subs(struct sd *sd)
+     }
+ }
+ 
+-static void decode(struct sd *sd, struct demux_packet *packet)
++static double decode(struct sd *sd, struct demux_packet *packet)
+ {
+     struct mp_subtitle_opts *opts = sd->opts;
+     struct sd_lavc_priv *priv = sd->priv;
+@@ -394,7 +394,7 @@ static void decode(struct sd *sd, struct demux_packet *packet)
+     int got_sub;
+     int res = avcodec_decode_subtitle2(ctx, &sub, &got_sub, priv->avpkt);
+     if (res < 0 || !got_sub)
+-        return;
++        return INFINITY;
+ 
+     mp_codec_info_from_av(ctx, priv->codec);
+ 
+@@ -431,7 +431,7 @@ static void decode(struct sd *sd, struct demux_packet *packet)
+         // This subtitle packet only signals the end of subtitle display.
+         if (!sub.num_rects) {
+             avsubtitle_free(&sub);
+-            return;
++            return pts;
+         }
+     }
+ 
+@@ -457,6 +457,7 @@ static void decode(struct sd *sd, struct demux_packet *packet)
+                          (struct seekpoint){.pts = pts, .endpts = endpts});
+         skip: ;
+     }
++    return pts;
+ }
+ 
+ static struct sub *get_current(struct sd_lavc_priv *priv, double pts)
+diff --git a/sub/sd_sbr.c b/sub/sd_sbr.c
+index ba6a90418..332ca7410 100644
+--- a/sub/sd_sbr.c
++++ b/sub/sd_sbr.c
+@@ -135,7 +135,7 @@ static int init(struct sd *sd)
+     return 0;
+ }
+ 
+-static void decode(struct sd *sd, struct demux_packet *packet)
++static double decode(struct sd *sd, struct demux_packet *packet)
+ {
+     struct sd_sbr_priv *ctx = sd->priv;
+ 
+@@ -167,6 +167,7 @@ static void decode(struct sd *sd, struct demux_packet *packet)
+         const char *error = sbr_get_last_error_string();
+         mp_err(sd->log, "Failed to load subtitles: %s\n", error);
+     }
++    return -INFINITY;
+ }
+ 
+ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
+diff --git a/video/out/bitmap_packer.c b/video/out/bitmap_packer.c
+index b87513fa8..089e3dcf6 100644
+--- a/video/out/bitmap_packer.c
++++ b/video/out/bitmap_packer.c
+@@ -131,6 +131,7 @@ int packer_pack(struct bitmap_packer *packer)
+     int w_orig = packer->w, h_orig = packer->h;
+     struct pos *in = packer->in;
+     int xmax = 0, ymax = 0;
++    int64_t area = 0;
+     for (int i = 0; i < packer->count; i++) {
+         if (in[i].x <= 0 || in[i].y <= 0) {
+             in[i] = (struct pos){0, 0};
+@@ -142,6 +143,7 @@ int packer_pack(struct bitmap_packer *packer)
+             return -1;
+         xmax = MPMAX(xmax, in[i].x);
+         ymax = MPMAX(ymax, in[i].y);
++        area += (int64_t)in[i].x * in[i].y;
+     }
+     if (xmax > packer->w)
+         packer->w = 1 << (mp_log2(xmax - 1) + 1);
+@@ -149,7 +151,10 @@ int packer_pack(struct bitmap_packer *packer)
+         packer->h = 1 << (mp_log2(ymax - 1) + 1);
+     while (1) {
+         int used_width = 0;
+-        int y = pack_rectangles(in, packer->result, packer->count,
++        int y = -1;
++        // A size with less area than the rectangles can't fit them.
++        if ((int64_t)packer->w * packer->h >= area)
++            y = pack_rectangles(in, packer->result, packer->count,
+                                 packer->w, packer->h,
+                                 packer->scratch, &used_width);
+         if (y >= 0) {
+diff --git a/video/out/gpu_next/video.c b/video/out/gpu_next/video.c
+index 6a9238cb0..f5ba74b2a 100644
+--- a/video/out/gpu_next/video.c
++++ b/video/out/gpu_next/video.c
+@@ -134,6 +134,11 @@ struct mppl_video {
+     struct mp_osd_res osd_res;
+     struct overlay_state osd_state;
+ 
++    // update_target_overlays() input
++    struct mp_image *osd_src;
++    int osd_flags;
++    bool osd_flush;
++
+     uint64_t last_id;
+     double queue_pts[VO_MAX_REQ_FRAMES];
+     double queue_pts_offset;
+@@ -586,9 +591,60 @@ static void update_overlays(struct mppl_video *p, struct mp_osd_res res,
+     talloc_free(subs);
+ }
+ 
++static struct mp_osd_res blend_subs_res(struct mppl_video *p, const struct pl_frame *image,
++                                        const struct pl_frame *target)
++{
++    const struct gl_video_opts *opts = p->opts_cache->opts;
++    float w = pl_rect_w(opts->blend_subs == BLEND_SUBS_VIDEO ? image->crop : target->crop);
++    float h = pl_rect_h(opts->blend_subs == BLEND_SUBS_VIDEO ? image->crop : target->crop);
++    float rx = w / pl_rect_w(image->crop);
++    float ry = h / pl_rect_h(image->crop);
++    return (struct mp_osd_res) {
++        .w = w,
++        .h = h,
++        .ml = -image->crop.x0 * rx,
++        .mr = (image->crop.x1 - p->image_params.w) * rx,
++        .mt = -image->crop.y0 * ry,
++        .mb = (image->crop.y1 - p->image_params.h) * ry,
++        .display_par = 1.0,
++    };
++}
++
++#if PL_API_VER >= 402
++static bool prefetch_overlays(struct mppl_video *p, struct mp_osd_res res, int flags,
++                              struct mp_image *src)
++{
++    int div[2];
++    mp_get_3d_side_by_side(src->params.stereo3d, div);
++    res.w /= div[0];
++    res.h /= div[1];
++    return osd_prefetch(p->osd, res, src->pts, flags, mp_draw_sub_formats);
++}
++#endif
++
++static float get_ref_luma(struct mppl_video *p);
++
++static bool update_target_overlays(pl_gpu gpu, struct pl_frame *target)
++{
++    struct mppl_video *p = target->user_data;
++    // Start any GPU work before waiting for overlays to be ready.
++    if (p->osd_flush)
++        pl_gpu_flush(gpu);
++    stats_time_start(p->stats, "osd-update");
++    update_overlays(p, p->osd_res, p->osd_flags, PL_OVERLAY_COORDS_DST_FRAME, &p->osd_state,
++                    target, p->osd_src, p->osd_src ? p->osd_src->params.stereo3d : 0,
++                    get_ref_luma(p));
++    stats_time_end(p->stats, "osd-update");
++    return true;
++}
++
+ struct frame_priv {
+     struct mppl_video *p;
+     struct overlay_state subs;
++    // subs is outdated, update_image_overlays() renders it at this size
++    bool subs_pending;
++    struct mp_osd_res subs_res;
++    bool subs_flush;
+     uint64_t osd_sync;
+     struct ra_hwdec *hwdec;
+     // Optional Dolby Vision FEL.
+@@ -597,6 +653,29 @@ struct frame_priv {
+     struct pl_frame el_frame;
+ };
+ 
++static bool update_image_overlays(pl_gpu gpu, struct pl_frame *image)
++{
++    struct mp_image *mpi = image->user_data;
++    struct frame_priv *fp = mpi->priv;
++    struct mppl_video *p = fp->p;
++    if (fp->subs_pending) {
++        const struct gl_video_opts *opts = p->opts_cache->opts;
++        enum pl_overlay_coords rel = opts->blend_subs == BLEND_SUBS_VIDEO
++            ? PL_OVERLAY_COORDS_SRC_CROP : PL_OVERLAY_COORDS_DST_CROP;
++        // Start any GPU work before waiting for overlays to be ready.
++        if (fp->subs_flush)
++            pl_gpu_flush(gpu);
++        stats_time_start(p->stats, "osd-blend-update");
++        update_overlays(p, fp->subs_res, OSD_DRAW_SUB_ONLY, rel, &fp->subs, image, mpi,
++                        mpi->params.stereo3d, get_ref_luma(p));
++        stats_time_end(p->stats, "osd-blend-update");
++        fp->subs_pending = false;
++    }
++    image->overlays = fp->subs.overlays;
++    image->num_overlays = fp->subs.num_overlays;
++    return true;
++}
++
+ static int plane_data_from_imgfmt(struct pl_plane_data out_data[4],
+                                   struct pl_bit_encoding *out_bits,
+                                   enum mp_imgfmt imgfmt, bool use_uint)
+@@ -1669,12 +1748,19 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
+             target.color.transfer = PL_COLOR_TRC_SRGB;
+ #endif
+     }
+-    stats_time_start(p->stats, "osd-update");
+-    update_overlays(p, p->osd_res,
+-                    (frame->current && opts->blend_subs) ? OSD_DRAW_OSD_ONLY : 0,
+-                    PL_OVERLAY_COORDS_DST_FRAME, &p->osd_state, &target, frame->current,
+-                    frame->current ? frame->current->params.stereo3d : 0, get_ref_luma(p));
+-    stats_time_end(p->stats, "osd-update");
++    p->osd_flags = (frame->current && opts->blend_subs) ? OSD_DRAW_OSD_ONLY : 0;
++    p->osd_src = frame->current;
++    p->osd_flush = false;
++    target.user_data = p;
++#if PL_API_VER >= 402
++    // libplacebo asks for the overlays when it draws them. This allows to
++    // pipeline the libass and gpu rendering.
++    if (frame->current)
++        p->osd_flush = !prefetch_overlays(p, p->osd_res, p->osd_flags, frame->current);
++    target.acquire_overlays = update_target_overlays;
++#else
++    update_target_overlays(gpu, &target);
++#endif
+     apply_crop(&target, p->dst, swframe->fbo->params.w, swframe->fbo->params.h);
+     update_tm_viz(&pars->color_map_params, &target);
+ 
+@@ -1732,33 +1818,25 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
+                 if (frame->redraw)
+                     p->osd_sync++;
+                 if (fp->osd_sync < p->osd_sync) {
+-                    float w = pl_rect_w(opts->blend_subs == BLEND_SUBS_VIDEO ? image->crop : target.crop);
+-                    float h = pl_rect_h(opts->blend_subs == BLEND_SUBS_VIDEO ? image->crop : target.crop);
+-                    float rx = w / pl_rect_w(image->crop);
+-                    float ry = h / pl_rect_h(image->crop);
+-                    struct mp_osd_res res = {
+-                        .w = w,
+-                        .h = h,
+-                        .ml = -image->crop.x0 * rx,
+-                        .mr = (image->crop.x1 - p->image_params.w) * rx,
+-                        .mt = -image->crop.y0 * ry,
+-                        .mb = (image->crop.y1 - p->image_params.h) * ry,
+-                        .display_par = 1.0,
+-                    };
+-                    enum pl_overlay_coords rel = opts->blend_subs == BLEND_SUBS_VIDEO
+-                        ? PL_OVERLAY_COORDS_SRC_CROP : PL_OVERLAY_COORDS_DST_CROP;
+-                    stats_time_start(p->stats, "osd-blend-update");
+-                    update_overlays(p, res, OSD_DRAW_SUB_ONLY,
+-                                    rel, &fp->subs, image, mpi,
+-                                    mpi->params.stereo3d, get_ref_luma(p));
+-                    stats_time_end(p->stats, "osd-blend-update");
++                    fp->subs_res = blend_subs_res(p, image, &target);
++                    fp->subs_pending = true;
+                     fp->osd_sync = p->osd_sync;
+                 }
+             } else {
+                 // Disable overlays when blend_subs is disabled
+-                image->num_overlays = 0;
++                fp->subs.num_overlays = 0;
++                fp->subs_pending = false;
+                 fp->osd_sync = 0;
+             }
++#if PL_API_VER >= 402
++            // libplacebo asks for the overlays when it draws them. This allows to
++            // pipeline the libass and gpu rendering.
++            fp->subs_flush = fp->subs_pending &&
++                !prefetch_overlays(p, fp->subs_res, OSD_DRAW_SUB_ONLY, mpi);
++            image->acquire_overlays = update_image_overlays;
++#else
++            update_image_overlays(gpu, image);
++#endif
+ 
+             // Update the frame signature to include the current OSD sync
+             // value, in order to disambiguate between identical frames with
+@@ -1904,6 +1982,10 @@ void mppl_video_screenshot(struct mppl_video *p, struct voctrl_screenshot *args)
+     // the resulting mix is the correct frame for this PTS
+     struct pl_frame image = *(struct pl_frame *) mix.frames[0];
+     struct mp_image *mpi = image.user_data;
++#if PL_API_VER >= 402
++    // The overlays of the screenshot are set below.
++    image.acquire_overlays = NULL;
++#endif
+ 
+     // Clear reference luminance before taking a screenshot, we want screenshot
+     // to be independent of the system reference luminance.
+@@ -2014,22 +2096,9 @@ void mppl_video_screenshot(struct mppl_video *p, struct voctrl_screenshot *args)
+ 
+     struct frame_priv *fp = mpi->priv;
+     if (opts->blend_subs) {
+-        float w = pl_rect_w(opts->blend_subs == BLEND_SUBS_VIDEO ? image.crop : target.crop);
+-        float h = pl_rect_h(opts->blend_subs == BLEND_SUBS_VIDEO ? image.crop : target.crop);
+-        float rx = w / pl_rect_w(image.crop);
+-        float ry = h / pl_rect_h(image.crop);
+-        struct mp_osd_res res = {
+-            .w = w,
+-            .h = h,
+-            .ml = -image.crop.x0 * rx,
+-            .mr = (image.crop.x1 - p->image_params.w) * rx,
+-            .mt = -image.crop.y0 * ry,
+-            .mb = (image.crop.y1 - p->image_params.h) * ry,
+-            .display_par = 1.0,
+-        };
+         enum pl_overlay_coords rel = opts->blend_subs == BLEND_SUBS_VIDEO
+             ? PL_OVERLAY_COORDS_SRC_CROP : PL_OVERLAY_COORDS_DST_CROP;
+-        update_overlays(p, res, osd_flags,
++        update_overlays(p, blend_subs_res(p, &image, &target), osd_flags,
+                         rel, &fp->subs, &image, mpi,
+                         mpi->params.stereo3d, 0);
+         fp->osd_sync = 0;
+diff --git a/video/out/vo.c b/video/out/vo.c
+index 5ca16ce0e..fc8648cf3 100644
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -987,6 +987,8 @@ void vo_queue_frame(struct vo *vo, struct vo_frame *frame)
+            (!in->current_frame || in->current_frame->num_vsyncs < 1));
+     in->hasframe = true;
+     frame->frame_id = ++(in->current_frame_id);
++    osd_stage_frame(vo->osd, frame->current->pts,
++                    frame->num_frames > 1 ? frame->frames[1]->pts : MP_NOPTS_VALUE);
+     in->frame_queued = frame;
+     in->wakeup_pts = frame->display_synced
+                    ? 0 : frame->pts + MPMAX(frame->duration, 0);
+@@ -1177,6 +1179,8 @@ static bool render_frame(struct vo *vo)
+         goto done;
+     }
+ 
++    osd_take_staged(vo->osd);
++
+     frame = vo_frame_ref(in->current_frame);
+     mp_assert(frame);
+ 
+@@ -1612,6 +1616,8 @@ void vo_redraw(struct vo *vo)
+ {
+     struct vo_internal *in = vo->in;
+     mp_mutex_lock(&in->lock);
++    if (!in->frame_queued)
++        osd_take_staged(vo->osd);
+     if (!in->request_redraw) {
+         in->request_redraw = true;
+         in->want_redraw = false;
+-- 
+2.34.1
+
