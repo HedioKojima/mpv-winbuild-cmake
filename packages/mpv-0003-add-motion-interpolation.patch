@@ -1,0 +1,368 @@
+From 7264b690e850396ab88f376ef21a47b354465a4a Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Kacper=20Michaj=C5=82ow?= <kasper93@gmail.com>
+Date: Thu, 10 Dec 2026 19:21:00 +0100
+Subject: [PATCH] vo_gpu_next: add --interpolation=motion
+
+Interpolate the missing frames along the motion estimated between two
+video frames instead of blending them, and fall back to --interpolation=yes
+where the estimation is not good enough.
+
+Adds the motion choice to --interpolation, --motion-interpolation-algo,
+-strength, -trace-steps, -block-size-coarse, -block-size-fine,
+-pyramid-levels, -search-radius-coarse, -search-radius-fine,
+-inpaint-threshold and -scale, the vo-passes/motion property, and raises
+the pass limit of the performance data to 128.
+
+Net result of mpv-player/mpv#18972 (7 commits), squashed into one commit
+for use as a build patch.
+---
+ .../motion-interpolation.txt                  |  4 ++
+ DOCS/man/input.rst                            |  1 +
+ DOCS/man/options.rst                          | 63 ++++++++++++++++++-
+ player/command.c                              |  8 +++
+ video/out/gpu/video.c                         |  7 ++-
+ video/out/gpu/video.h                         |  8 ++-
+ video/out/gpu_next/video.c                    | 58 ++++++++++++++++-
+ video/out/vo.h                                |  4 +-
+ 8 files changed, 146 insertions(+), 7 deletions(-)
+ create mode 100644 DOCS/interface-changes/motion-interpolation.txt
+
+diff --git a/DOCS/interface-changes/motion-interpolation.txt b/DOCS/interface-changes/motion-interpolation.txt
+new file mode 100644
+index 000000000..b693d9067
+--- /dev/null
++++ b/DOCS/interface-changes/motion-interpolation.txt
+@@ -0,0 +1,4 @@
++add `vo-passes/motion`
++add `motion` choice to `--interpolation`
++add `--motion-interpolation-algo`, `--motion-interpolation-strength` and `--motion-interpolation-trace-steps` options
++add `--motion-interpolation-block-size-coarse`, `--motion-interpolation-block-size-fine`, `--motion-interpolation-pyramid-levels`, `--motion-interpolation-search-radius-coarse`, `--motion-interpolation-search-radius-fine`, `--motion-interpolation-inpaint-threshold` and `--motion-interpolation-scale` options
+diff --git a/DOCS/man/input.rst b/DOCS/man/input.rst
+index 51d8e81e2..9c055dab7 100644
+--- a/DOCS/man/input.rst
++++ b/DOCS/man/input.rst
+@@ -3910,6 +3910,7 @@ Property list
+     This is further subdivided into two frame types, ``vo-passes/fresh`` for
+     fresh frames (which have to be uploaded, scaled, etc.) and
+     ``vo-passes/redraw`` for redrawn frames (which only have to be re-painted).
++    ``vo-passes/motion`` lists the passes of the motion estimation.
+     The number of passes for any given subtype can change from frame to frame,
+     and should not be relied upon.
+ 
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index bc357b5a2..f89b7e97b 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -6251,7 +6251,7 @@ them.
+     The slope of the sigmoid curve used for ``--sigmoid-upscaling``, must be a
+     float between 1.0 and 20.0. Defaults to 6.5 if not specified.
+ 
+-``--interpolation``
++``--interpolation=<no|yes|motion>``
+     Reduce stuttering caused by mismatches in the video fps and display refresh
+     rate (also known as judder).
+ 
+@@ -6262,6 +6262,10 @@ them.
+     the video along the temporal axis. The filter used can be controlled using
+     the ``--tscale`` setting.
+ 
++    With ``motion``, the missing frames are interpolated along the motion
++    estimated between two video frames instead. Where that is not possible, it
++    falls back to ``yes``. (``--vo=gpu-next`` only)
++
+     Enabling this at runtime may require setting ``--hwdec-extra-frames``, as
+     the hardware decoder's surface pool is sized at decoder initialization.
+ 
+@@ -6302,6 +6306,63 @@ them.
+     to on. (Only affects ``--vo=gpu-next``, note that ``--vo=gpu`` always
+     invalidates interpolated frames)
+ 
++``--motion-interpolation-algo=<gather|global-motion|visualize|quality>``
++    The algorithm used by ``--interpolation=motion`` (default: gather).
++
++    gather
++        Gather every pixel from both frames along the motion vectors estimated
++        at its position.
++    global-motion
++        Shift both frames by the global motion of the picture. Only suited for
++        static pans.
++    visualize
++        Show the direction and length of the motion vectors as colors.
++    quality
++        Show where the motion vectors are of low quality, the forward ones in
++        magenta and the backward ones in cyan.
++
++``--motion-interpolation-strength=<-1..1>``
++    How readily the estimated motion is trusted (default: 0). Where the
++    quality of the estimation is too low for this value, the frames are
++    blended instead. ``1`` always interpolates along the motion, ``-1`` always
++    blends.
++
++``--motion-interpolation-trace-steps=<0..16>``
++    How many steps the ``gather`` algorithm follows the motion vectors from
++    one position to the next (default: 3). This finds fast moving small
++    objects and costs performance. ``0`` disables it, odd numbers are
++    recommended.
++
++``--motion-interpolation-block-size-coarse=<2..64>``
++    Side length in pixels of the blocks that the motion search of
++    ``--interpolation=motion`` works on (default: 8). Has to be even. Smaller
++    blocks follow finer detail and are slower.
++
++``--motion-interpolation-block-size-fine=<1..64>``
++    Side length in pixels of the squares that the motion vectors are refined
++    to after the search (default: 1). The size that is used may be coarser,
++    and is never above ``--motion-interpolation-block-size-coarse``.
++
++``--motion-interpolation-pyramid-levels=<auto|1..16>``
++    Number of resolutions the motion is searched at, each half the size of
++    the one before, starting with the full one (default: auto). ``auto``
++    derives it from the size of the video and
++    ``--motion-interpolation-block-size-coarse``.
++
++``--motion-interpolation-search-radius-coarse=<0..32>``, ``--motion-interpolation-search-radius-fine=<0..32>``
++    Search radius of the motion search in pixels, at the smallest resolution
++    (default: 4) and at all the others (default: 1). With a single resolution
++    only the fine radius is used.
++
++``--motion-interpolation-inpaint-threshold=<0..1>``
++    Motion vectors of content that is less visible in the other frame than
++    this value are blended with those of more visible content around them
++    (default: 0.35). ``0`` disables this.
++
++``--motion-interpolation-scale=<0.5..1>``
++    Scale of the resolution the motion is estimated at (default: 1). Lower
++    values are faster and less accurate.
++
+ ``--opengl-pbo``
+     Enable use of PBOs. On some drivers this can be faster, especially if the
+     source video size is huge (e.g. so called "4K" video). On other drivers it
+diff --git a/player/command.c b/player/command.c
+index ab2b30c47..4721e854d 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -3114,6 +3114,10 @@ static int mp_property_vo_passes(void *ctx, struct m_property *prop,
+         char *res = NULL;
+         res = talloc_asprintf_append(res, "fresh:\n");
+         res = asprint_perf(res, &data->fresh);
++        if (data->motion.count) {
++            res = talloc_asprintf_append(res, "\nmotion:\n");
++            res = asprint_perf(res, &data->motion);
++        }
+         res = talloc_asprintf_append(res, "\nredraw:\n");
+         res = asprint_perf(res, &data->redraw);
+         *(char **)arg = res;
+@@ -3127,6 +3131,10 @@ static int mp_property_vo_passes(void *ctx, struct m_property *prop,
+         struct mpv_node *redraw = node_map_add(&node, "redraw", MPV_FORMAT_NODE_ARRAY);
+         get_frame_perf(fresh, &data->fresh);
+         get_frame_perf(redraw, &data->redraw);
++        if (data->motion.count) {
++            struct mpv_node *motion = node_map_add(&node, "motion", MPV_FORMAT_NODE_ARRAY);
++            get_frame_perf(motion, &data->motion);
++        }
+         *(struct mpv_node *)arg = node;
+         break;
+     }
+diff --git a/video/out/gpu/video.c b/video/out/gpu/video.c
+index 6122e5142..2188a62e4 100644
+--- a/video/out/gpu/video.c
++++ b/video/out/gpu/video.c
+@@ -545,7 +545,10 @@ const struct m_sub_options gl_video_conf = {
+         {"background-tile-color-0", OPT_COLOR(background_tile_color[0])},
+         {"background-tile-color-1", OPT_COLOR(background_tile_color[1])},
+         {"background-tile-size", OPT_INT(background_tile_size), M_RANGE(1, 4096)},
+-        {"interpolation", OPT_BOOL(interpolation)},
++        {"interpolation", OPT_CHOICE(interpolation,
++            {"no", INTERPOLATION_NO},
++            {"yes", INTERPOLATION_YES},
++            {"motion", INTERPOLATION_MOTION})},
+         {"interpolation-threshold", OPT_FLOAT(interpolation_threshold)},
+         {"blend-subtitles", OPT_CHOICE(blend_subs,
+             {"no", BLEND_SUBS_NO},
+@@ -4166,7 +4169,7 @@ static void check_gl_features(struct gl_video *p)
+                 // p->opts is a copy => we can just mess with it.
+                 p->opts.scaler[n].kernel.function = SCALER_BILINEAR;
+                 if (n == SCALER_TSCALE)
+-                    p->opts.interpolation = false;
++                    p->opts.interpolation = INTERPOLATION_NO;
+             }
+         }
+     }
+diff --git a/video/out/gpu/video.h b/video/out/gpu/video.h
+index cb4bd16fc..7cb8d7d62 100644
+--- a/video/out/gpu/video.h
++++ b/video/out/gpu/video.h
+@@ -86,6 +86,12 @@ enum blend_subs_mode {
+     BLEND_SUBS_VIDEO,
+ };
+ 
++enum interpolation_mode {
++    INTERPOLATION_NO = 0,
++    INTERPOLATION_YES,
++    INTERPOLATION_MOTION,
++};
++
+ enum tone_mapping {
+     TONE_MAPPING_AUTO,
+     TONE_MAPPING_CLIP,
+@@ -166,7 +172,7 @@ struct gl_video_opts {
+     struct m_color background_color;
+     struct m_color background_tile_color[2];
+     int background_tile_size;
+-    bool interpolation;
++    int interpolation;
+     float interpolation_threshold;
+     int blend_subs;
+     char **user_shaders;
+diff --git a/video/out/gpu_next/video.c b/video/out/gpu_next/video.c
+index 6a9238cb0..35c065eb6 100644
+--- a/video/out/gpu_next/video.c
++++ b/video/out/gpu_next/video.c
+@@ -169,6 +169,7 @@ struct mppl_video {
+     // Performance data of last frame
+     struct frame_info perf_fresh;
+     struct frame_info perf_redraw;
++    struct frame_info perf_motion;
+ 
+     struct mp_image_params image_params;
+ 
+@@ -192,6 +193,10 @@ struct gl_next_opts {
+     float background_blur_radius;
+     float corner_rounding;
+     bool inter_preserve;
++#if PL_API_VER >= 414
++    int frame_interp_algo;
++    struct pl_frame_interp_params frame_interp_params;
++#endif
+     struct user_lut lut;
+     struct user_lut image_lut;
+     struct user_lut target_lut;
+@@ -236,6 +241,31 @@ const struct m_sub_options gl_next_conf = {
+         {"background-blur-radius", OPT_FLOAT(background_blur_radius)},
+         {"corner-rounding", OPT_FLOAT(corner_rounding), M_RANGE(0, 1)},
+         {"interpolation-preserve", OPT_BOOL(inter_preserve)},
++#if PL_API_VER >= 414
++        {"motion-interpolation-algo", OPT_CHOICE(frame_interp_algo,
++            {"gather",        PL_FRAME_INTERP_GATHER},
++            {"global-motion", PL_FRAME_INTERP_GLOBAL_MOTION},
++            {"visualize",     PL_FRAME_INTERP_VISUALIZE},
++            {"quality",       PL_FRAME_INTERP_QUALITY})},
++        {"motion-interpolation-strength", OPT_FLOAT(frame_interp_params.strength),
++            M_RANGE(-1, 1)},
++        {"motion-interpolation-trace-steps", OPT_INT(frame_interp_params.trace_steps),
++            M_RANGE(0, 16)},
++        {"motion-interpolation-block-size-coarse",
++            OPT_INT(frame_interp_params.motion.block_size_coarse), M_RANGE(2, 64)},
++        {"motion-interpolation-block-size-fine",
++            OPT_INT(frame_interp_params.motion.block_size_fine), M_RANGE(1, 64)},
++        {"motion-interpolation-pyramid-levels",
++            OPT_CHOICE(frame_interp_params.motion.pyramid_levels, {"auto", 0}), M_RANGE(1, 16)},
++        {"motion-interpolation-search-radius-coarse",
++            OPT_INT(frame_interp_params.motion.search_radius_coarse), M_RANGE(0, 32)},
++        {"motion-interpolation-search-radius-fine",
++            OPT_INT(frame_interp_params.motion.search_radius_fine), M_RANGE(0, 32)},
++        {"motion-interpolation-inpaint-threshold",
++            OPT_FLOAT(frame_interp_params.motion.inpaint_threshold), M_RANGE(0, 1)},
++        {"motion-interpolation-scale",
++            OPT_FLOAT(frame_interp_params.motion.scale), M_RANGE(0.5, 1)},
++#endif
+         {"lut", OPT_STRING(lut.opt), .flags = M_OPT_FILE},
+         {"lut-type", OPT_CHOICE_C(lut.type, lut_types)},
+         {"image-lut", OPT_STRING(image_lut.opt), .flags = M_OPT_FILE},
+@@ -253,6 +283,9 @@ const struct m_sub_options gl_next_conf = {
+         .border_background = BACKGROUND_COLOR,
+         .background_blur_radius = 16.0f,
+         .inter_preserve = true,
++#if PL_API_VER >= 414
++        .frame_interp_params = { PL_FRAME_INTERP_DEFAULTS },
++#endif
+         .image_subs_hdr_peak = 1000,
+         .target_hint = -1,
+         .target_hint_strict = true,
+@@ -1114,9 +1147,16 @@ static void info_callback(void *priv, const struct pl_render_info *info)
+     switch (info->stage) {
+     case PL_RENDER_STAGE_FRAME: frame = &p->perf_fresh; break;
+     case PL_RENDER_STAGE_BLEND: frame = &p->perf_redraw; break;
+-    default: abort();
++#if PL_API_VER >= 391
++    case PL_RENDER_STAGE_MOTION: frame = &p->perf_motion; break;
++#endif
++    default: return;
+     }
+ 
++    // The motion estimation of a frame runs after its own passes.
++    if (frame == &p->perf_fresh && !info->index)
++        p->perf_motion.count = 0;
++
+     frame->count = info->index + 1;
+     pl_dispatch_info_move(&frame->info[info->index], info->pass);
+ }
+@@ -1307,6 +1347,10 @@ static struct frame_params get_frame_params(struct mppl_video *p, struct vo_fram
+     params.preserve_mixing_cache = p->next_opts->inter_preserve && !frame->still;
+     if (frame->still || p->paused)
+         params.frame_mixer = NULL;
++#if PL_API_VER >= 414
++    if (!can_interpolate)
++        params.frame_interp_params = NULL;
++#endif
+ 
+     if (frame->current && frame->current->params.vflip) {
+         pl_matrix2x2 m = { .m = {{1, 0}, {0, -1}}, };
+@@ -2187,6 +2231,7 @@ void mppl_video_perfdata(struct mppl_video *p, struct voctrl_performance_data *p
+ {
+     copy_frame_info_to_mp(&p->perf_fresh, &perf->fresh, &p->hwdec.perf, &p->sw_upload_perf);
+     copy_frame_info_to_mp(&p->perf_redraw, &perf->redraw, NULL, NULL);
++    copy_frame_info_to_mp(&p->perf_motion, &perf->motion, NULL, NULL);
+ }
+ 
+ void mppl_video_load_hwdecs(struct mppl_video *p, struct mp_hwdec_devices *devs,
+@@ -2419,6 +2464,7 @@ void mppl_video_uninit(struct mppl_video *p)
+     for (int i = 0; i < VO_PASS_PERF_MAX; ++i) {
+         pl_shader_info_deref(&p->perf_fresh.info[i].shader);
+         pl_shader_info_deref(&p->perf_redraw.info[i].shader);
++        pl_shader_info_deref(&p->perf_motion.info[i].shader);
+     }
+ 
+     pl_options_free(&p->pars);
+@@ -2783,6 +2829,16 @@ static void update_render_options(struct mppl_video *p)
+     pars->params.downscaler = map_scaler(p, SCALER_DSCALE);
+     pars->params.plane_upscaler = map_scaler(p, SCALER_CSCALE);
+     pars->params.frame_mixer = opts->interpolation ? map_scaler(p, SCALER_TSCALE) : NULL;
++#if PL_API_VER >= 414
++    pars->params.frame_interp_params =
++        opts->interpolation == INTERPOLATION_MOTION ? &pars->frame_interp_params : NULL;
++    pars->frame_interp_params = p->next_opts->frame_interp_params;
++    pars->frame_interp_params.algo = p->next_opts->frame_interp_algo;
++    // Reset frame interpolation errors before applying new settings.
++    pl_renderer_reset_errors(p->rr, &(struct pl_render_errors){
++        .errors = PL_RENDER_ERR_FRAME_INTERPOLATION,
++    });
++#endif
+ 
+     // Request as many frames as required from the decoder, depending on the
+     // speed VPS/FPS ratio libplacebo may need more frames. Request frames up to
+diff --git a/video/out/vo.h b/video/out/vo.h
+index 1ad5d69c2..906f93d7d 100644
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -167,7 +167,7 @@ struct mp_pass_perf {
+     uint64_t count;
+ };
+ 
+-#define VO_PASS_PERF_MAX 64
++#define VO_PASS_PERF_MAX 128
+ #define VO_PASS_DESC_MAX_LEN 256
+ 
+ struct mp_frame_perf {
+@@ -177,7 +177,7 @@ struct mp_frame_perf {
+ };
+ 
+ struct voctrl_performance_data {
+-    struct mp_frame_perf fresh, redraw;
++    struct mp_frame_perf fresh, redraw, motion;
+ };
+ 
+ struct voctrl_screenshot {
+-- 
+2.34.1
+
