@@ -1,4 +1,4 @@
-From e38a129081db2123f6c4cebbd215424082c1155b Mon Sep 17 00:00:00 2001
+From 5d9c48a7a0018d33505b508c8428f90a3a810301 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Kacper=20Michaj=C5=82ow?= <kasper93@gmail.com>
 Date: Sat, 28 Nov 2026 03:49:53 +0100
 Subject: [PATCH] osd: render the subtitles, the OSD and the script overlays on
@@ -28,7 +28,7 @@ for use as a build patch.
  sub/osd.h                             |   5 +
  sub/osd_libass.c                      | 201 ++++++++------
  sub/osd_state.h                       |  60 +++-
- sub/packer.c                          |  36 ++-
+ sub/packer.c                          |  15 +-
  sub/sd.h                              |   5 +-
  sub/sd_ass.c                          |  30 +-
  sub/sd_lavc.c                         |   7 +-
@@ -36,7 +36,7 @@ for use as a build patch.
  video/out/bitmap_packer.c             |   7 +-
  video/out/gpu_next/video.c            | 151 +++++++---
  video/out/vo.c                        |   6 +
- 21 files changed, 867 insertions(+), 221 deletions(-)
+ 21 files changed, 860 insertions(+), 207 deletions(-)
  create mode 100644 DOCS/interface-changes/osd-thread.txt
 
 diff --git a/DOCS/interface-changes/osd-thread.txt b/DOCS/interface-changes/osd-thread.txt
@@ -1534,59 +1534,10 @@ index 57bd565c6..b8a9b7d25 100644
 +
  #endif
 diff --git a/sub/packer.c b/sub/packer.c
-index bebb4561f..3050a5e94 100644
+index a0b0c54ae..3050a5e94 100644
 --- a/sub/packer.c
 +++ b/sub/packer.c
-@@ -36,10 +36,12 @@
- #include "osd.h"
- #include "video/out/bitmap_packer.h"
- #include "video/mp_image.h"
-+#include "video/mp_image_pool.h"
- 
- struct mp_sub_packer {
-     struct sub_bitmap *cached_parts; // only for the array memory
-     struct sub_bitmap *cached_subrandr_images;
-+    struct mp_image_pool *pool;
-     struct mp_image *cached_img;
-     struct sub_bitmaps cached_subs;
-     bool cached_subs_valid;
-@@ -53,6 +55,7 @@ struct mp_sub_packer *mp_sub_packer_alloc(void *ta_parent)
-     struct mp_sub_packer *p = talloc_zero(ta_parent, struct mp_sub_packer);
-     p->packer = talloc_zero(p, struct bitmap_packer);
-     p->packer->padding = 1; // assume bilinear sampling
-+    p->pool = mp_image_pool_new(p);
-     return p;
- }
- 
-@@ -72,23 +75,13 @@ static bool pack(struct mp_sub_packer *p, struct sub_bitmaps *res, int imgfmt)
-     res->packed_w = bb[1].x;
-     res->packed_h = bb[1].y;
- 
--    if (!p->cached_img || p->cached_img->w < res->packed_w ||
--                          p->cached_img->h < res->packed_h ||
--                          p->cached_img->imgfmt != imgfmt)
--    {
--        talloc_free(p->cached_img);
--        p->cached_img = mp_image_alloc(imgfmt, p->packer->w, p->packer->h);
--        if (!p->cached_img) {
--            packer_reset(p->packer);
--            return false;
--        }
--        talloc_steal(p, p->cached_img);
--    }
--
--    if (!mp_image_make_writeable(p->cached_img)) {
-+    talloc_free(p->cached_img);
-+    p->cached_img = mp_image_pool_get(p->pool, imgfmt, p->packer->w, p->packer->h);
-+    if (!p->cached_img) {
-         packer_reset(p->packer);
-         return false;
-     }
-+    talloc_steal(p, p->cached_img);
- 
-     res->packed = p->cached_img;
- 
-@@ -163,6 +156,13 @@ static void draw_ass_rgba(unsigned char *src, int src_w, int src_h,
+@@ -156,6 +156,13 @@ static void draw_ass_rgba(unsigned char *src, int src_w, int src_h,
      dst += dst_y * dst_stride + dst_x * 4;
  
      for (int y = 0; y < src_h; y++, dst += dst_stride, src += src_stride) {
@@ -1600,7 +1551,7 @@ index bebb4561f..3050a5e94 100644
          uint32_t *dstrow = (uint32_t *) dst;
          for (int x = 0; x < src_w; x++) {
              const unsigned int v = src[x];
-@@ -311,12 +311,10 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
+@@ -304,12 +311,10 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
          }
      }
  
