@@ -1,44 +1,51 @@
-From 7264b690e850396ab88f376ef21a47b354465a4a Mon Sep 17 00:00:00 2001
+From 9f9848e6d5b15a05a233438fe38bba894754260e Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Kacper=20Michaj=C5=82ow?= <kasper93@gmail.com>
 Date: Thu, 10 Dec 2026 19:21:00 +0100
 Subject: [PATCH] vo_gpu_next: add --interpolation=motion
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
 Interpolate the missing frames along the motion estimated between two
 video frames instead of blending them, and fall back to --interpolation=yes
 where the estimation is not good enough.
 
 Adds the motion choice to --interpolation, --motion-interpolation-algo,
--strength, -trace-steps, -block-size-coarse, -block-size-fine,
+-visualize, -strength, -trace-steps, -block-size-coarse, -block-size-fine,
 -pyramid-levels, -search-radius-coarse, -search-radius-fine,
--inpaint-threshold and -scale, the vo-passes/motion property, and raises
-the pass limit of the performance data to 128.
+-inpaint-threshold and -scale, the vo-passes/motion property, and raises the
+pass limit of the performance data to 128.
 
-Net result of mpv-player/mpv#18972 (7 commits), squashed into one commit
-for use as a build patch.
+Squashed from mpv PR 18972 by Kacper Michajłow and ported to the current
+libplacebo API: upstream removed PL_FRAME_INTERP_GLOBAL_MOTION and replaced
+PL_FRAME_INTERP_QUALITY/OCCLUSION with pl_frame_interp_params.visualize, so
+the algorithm choice is gather|visualize again and the debug modes moved to
+--motion-interpolation-visualize=<flow|quality|occlusion>. Requires
+libplacebo API 418.
 ---
  .../motion-interpolation.txt                  |  4 ++
  DOCS/man/input.rst                            |  1 +
- DOCS/man/options.rst                          | 63 ++++++++++++++++++-
+ DOCS/man/options.rst                          | 69 ++++++++++++++++++-
  player/command.c                              |  8 +++
- video/out/gpu/video.c                         |  7 ++-
+ video/out/gpu/video.c                         |  7 +-
  video/out/gpu/video.h                         |  8 ++-
- video/out/gpu_next/video.c                    | 58 ++++++++++++++++-
+ video/out/gpu_next/video.c                    | 68 +++++++++++++++++-
  video/out/vo.h                                |  4 +-
- 8 files changed, 146 insertions(+), 7 deletions(-)
+ 8 files changed, 162 insertions(+), 7 deletions(-)
  create mode 100644 DOCS/interface-changes/motion-interpolation.txt
 
 diff --git a/DOCS/interface-changes/motion-interpolation.txt b/DOCS/interface-changes/motion-interpolation.txt
 new file mode 100644
-index 000000000..b693d9067
+index 0000000..3096b96
 --- /dev/null
 +++ b/DOCS/interface-changes/motion-interpolation.txt
 @@ -0,0 +1,4 @@
 +add `vo-passes/motion`
 +add `motion` choice to `--interpolation`
-+add `--motion-interpolation-algo`, `--motion-interpolation-strength` and `--motion-interpolation-trace-steps` options
++add `--motion-interpolation-algo`, `--motion-interpolation-visualize`, `--motion-interpolation-strength` and `--motion-interpolation-trace-steps` options
 +add `--motion-interpolation-block-size-coarse`, `--motion-interpolation-block-size-fine`, `--motion-interpolation-pyramid-levels`, `--motion-interpolation-search-radius-coarse`, `--motion-interpolation-search-radius-fine`, `--motion-interpolation-inpaint-threshold` and `--motion-interpolation-scale` options
 diff --git a/DOCS/man/input.rst b/DOCS/man/input.rst
-index 51d8e81e2..9c055dab7 100644
+index 51d8e81..9c055da 100644
 --- a/DOCS/man/input.rst
 +++ b/DOCS/man/input.rst
 @@ -3910,6 +3910,7 @@ Property list
@@ -50,7 +57,7 @@ index 51d8e81e2..9c055dab7 100644
      and should not be relied upon.
  
 diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
-index bc357b5a2..f89b7e97b 100644
+index bc357b5..b815199 100644
 --- a/DOCS/man/options.rst
 +++ b/DOCS/man/options.rst
 @@ -6251,7 +6251,7 @@ them.
@@ -73,24 +80,30 @@ index bc357b5a2..f89b7e97b 100644
      Enabling this at runtime may require setting ``--hwdec-extra-frames``, as
      the hardware decoder's surface pool is sized at decoder initialization.
  
-@@ -6302,6 +6306,63 @@ them.
+@@ -6302,6 +6306,69 @@ them.
      to on. (Only affects ``--vo=gpu-next``, note that ``--vo=gpu`` always
      invalidates interpolated frames)
  
-+``--motion-interpolation-algo=<gather|global-motion|visualize|quality>``
++``--motion-interpolation-algo=<gather|visualize>``
 +    The algorithm used by ``--interpolation=motion`` (default: gather).
 +
 +    gather
 +        Gather every pixel from both frames along the motion vectors estimated
 +        at its position.
-+    global-motion
-+        Shift both frames by the global motion of the picture. Only suited for
-+        static pans.
 +    visualize
-+        Show the direction and length of the motion vectors as colors.
++        Debugging aid. Instead of the interpolated frame, draw whatever
++        ``--motion-interpolation-visualize`` selects.
++
++``--motion-interpolation-visualize=<flow|quality|occlusion>``
++    What ``--motion-interpolation-algo=visualize`` draws (default: flow).
++
++    flow
++        Direction and length of the motion vectors, as colors.
 +    quality
-+        Show where the motion vectors are of low quality, the forward ones in
-+        magenta and the backward ones in cyan.
++        Where the motion vectors are of low quality.
++    occlusion
++        The vector quality maps of the forward and backward fields, in magenta
++        and cyan respectively.
 +
 +``--motion-interpolation-strength=<-1..1>``
 +    How readily the estimated motion is trusted (default: 0). Where the
@@ -138,7 +151,7 @@ index bc357b5a2..f89b7e97b 100644
      Enable use of PBOs. On some drivers this can be faster, especially if the
      source video size is huge (e.g. so called "4K" video). On other drivers it
 diff --git a/player/command.c b/player/command.c
-index ab2b30c47..4721e854d 100644
+index ab2b30c..4721e85 100644
 --- a/player/command.c
 +++ b/player/command.c
 @@ -3114,6 +3114,10 @@ static int mp_property_vo_passes(void *ctx, struct m_property *prop,
@@ -164,7 +177,7 @@ index ab2b30c47..4721e854d 100644
          break;
      }
 diff --git a/video/out/gpu/video.c b/video/out/gpu/video.c
-index 6122e5142..2188a62e4 100644
+index 6122e51..2188a62 100644
 --- a/video/out/gpu/video.c
 +++ b/video/out/gpu/video.c
 @@ -545,7 +545,10 @@ const struct m_sub_options gl_video_conf = {
@@ -189,7 +202,7 @@ index 6122e5142..2188a62e4 100644
          }
      }
 diff --git a/video/out/gpu/video.h b/video/out/gpu/video.h
-index cb4bd16fc..7cb8d7d62 100644
+index cb4bd16..7cb8d7d 100644
 --- a/video/out/gpu/video.h
 +++ b/video/out/gpu/video.h
 @@ -86,6 +86,12 @@ enum blend_subs_mode {
@@ -215,7 +228,7 @@ index cb4bd16fc..7cb8d7d62 100644
      int blend_subs;
      char **user_shaders;
 diff --git a/video/out/gpu_next/video.c b/video/out/gpu_next/video.c
-index 6a9238cb0..35c065eb6 100644
+index 6a9238c..e0b28df 100644
 --- a/video/out/gpu_next/video.c
 +++ b/video/out/gpu_next/video.c
 @@ -169,6 +169,7 @@ struct mppl_video {
@@ -226,27 +239,34 @@ index 6a9238cb0..35c065eb6 100644
  
      struct mp_image_params image_params;
  
-@@ -192,6 +193,10 @@ struct gl_next_opts {
+@@ -192,6 +193,13 @@ struct gl_next_opts {
      float background_blur_radius;
      float corner_rounding;
      bool inter_preserve;
 +#if PL_API_VER >= 414
 +    int frame_interp_algo;
++#if PL_API_VER >= 418
++    int frame_interp_visualize;
++#endif
 +    struct pl_frame_interp_params frame_interp_params;
 +#endif
      struct user_lut lut;
      struct user_lut image_lut;
      struct user_lut target_lut;
-@@ -236,6 +241,31 @@ const struct m_sub_options gl_next_conf = {
+@@ -236,6 +244,35 @@ const struct m_sub_options gl_next_conf = {
          {"background-blur-radius", OPT_FLOAT(background_blur_radius)},
          {"corner-rounding", OPT_FLOAT(corner_rounding), M_RANGE(0, 1)},
          {"interpolation-preserve", OPT_BOOL(inter_preserve)},
 +#if PL_API_VER >= 414
 +        {"motion-interpolation-algo", OPT_CHOICE(frame_interp_algo,
-+            {"gather",        PL_FRAME_INTERP_GATHER},
-+            {"global-motion", PL_FRAME_INTERP_GLOBAL_MOTION},
-+            {"visualize",     PL_FRAME_INTERP_VISUALIZE},
-+            {"quality",       PL_FRAME_INTERP_QUALITY})},
++            {"gather",    PL_FRAME_INTERP_GATHER},
++            {"visualize", PL_FRAME_INTERP_VISUALIZE})},
++#if PL_API_VER >= 418
++        {"motion-interpolation-visualize", OPT_CHOICE(frame_interp_visualize,
++            {"flow",      PL_MOTION_VISUALIZE_FLOW},
++            {"quality",   PL_MOTION_VISUALIZE_QUALITY},
++            {"occlusion", PL_MOTION_VISUALIZE_OCCLUSION})},
++#endif
 +        {"motion-interpolation-strength", OPT_FLOAT(frame_interp_params.strength),
 +            M_RANGE(-1, 1)},
 +        {"motion-interpolation-trace-steps", OPT_INT(frame_interp_params.trace_steps),
@@ -269,7 +289,7 @@ index 6a9238cb0..35c065eb6 100644
          {"lut", OPT_STRING(lut.opt), .flags = M_OPT_FILE},
          {"lut-type", OPT_CHOICE_C(lut.type, lut_types)},
          {"image-lut", OPT_STRING(image_lut.opt), .flags = M_OPT_FILE},
-@@ -253,6 +283,9 @@ const struct m_sub_options gl_next_conf = {
+@@ -253,6 +290,9 @@ const struct m_sub_options gl_next_conf = {
          .border_background = BACKGROUND_COLOR,
          .background_blur_radius = 16.0f,
          .inter_preserve = true,
@@ -279,7 +299,7 @@ index 6a9238cb0..35c065eb6 100644
          .image_subs_hdr_peak = 1000,
          .target_hint = -1,
          .target_hint_strict = true,
-@@ -1114,9 +1147,16 @@ static void info_callback(void *priv, const struct pl_render_info *info)
+@@ -1114,9 +1154,16 @@ static void info_callback(void *priv, const struct pl_render_info *info)
      switch (info->stage) {
      case PL_RENDER_STAGE_FRAME: frame = &p->perf_fresh; break;
      case PL_RENDER_STAGE_BLEND: frame = &p->perf_redraw; break;
@@ -297,7 +317,7 @@ index 6a9238cb0..35c065eb6 100644
      frame->count = info->index + 1;
      pl_dispatch_info_move(&frame->info[info->index], info->pass);
  }
-@@ -1307,6 +1347,10 @@ static struct frame_params get_frame_params(struct mppl_video *p, struct vo_fram
+@@ -1307,6 +1354,10 @@ static struct frame_params get_frame_params(struct mppl_video *p, struct vo_fram
      params.preserve_mixing_cache = p->next_opts->inter_preserve && !frame->still;
      if (frame->still || p->paused)
          params.frame_mixer = NULL;
@@ -308,7 +328,7 @@ index 6a9238cb0..35c065eb6 100644
  
      if (frame->current && frame->current->params.vflip) {
          pl_matrix2x2 m = { .m = {{1, 0}, {0, -1}}, };
-@@ -2187,6 +2231,7 @@ void mppl_video_perfdata(struct mppl_video *p, struct voctrl_performance_data *p
+@@ -2187,6 +2238,7 @@ void mppl_video_perfdata(struct mppl_video *p, struct voctrl_performance_data *p
  {
      copy_frame_info_to_mp(&p->perf_fresh, &perf->fresh, &p->hwdec.perf, &p->sw_upload_perf);
      copy_frame_info_to_mp(&p->perf_redraw, &perf->redraw, NULL, NULL);
@@ -316,7 +336,7 @@ index 6a9238cb0..35c065eb6 100644
  }
  
  void mppl_video_load_hwdecs(struct mppl_video *p, struct mp_hwdec_devices *devs,
-@@ -2419,6 +2464,7 @@ void mppl_video_uninit(struct mppl_video *p)
+@@ -2419,6 +2471,7 @@ void mppl_video_uninit(struct mppl_video *p)
      for (int i = 0; i < VO_PASS_PERF_MAX; ++i) {
          pl_shader_info_deref(&p->perf_fresh.info[i].shader);
          pl_shader_info_deref(&p->perf_redraw.info[i].shader);
@@ -324,7 +344,7 @@ index 6a9238cb0..35c065eb6 100644
      }
  
      pl_options_free(&p->pars);
-@@ -2783,6 +2829,16 @@ static void update_render_options(struct mppl_video *p)
+@@ -2783,6 +2836,19 @@ static void update_render_options(struct mppl_video *p)
      pars->params.downscaler = map_scaler(p, SCALER_DSCALE);
      pars->params.plane_upscaler = map_scaler(p, SCALER_CSCALE);
      pars->params.frame_mixer = opts->interpolation ? map_scaler(p, SCALER_TSCALE) : NULL;
@@ -333,6 +353,9 @@ index 6a9238cb0..35c065eb6 100644
 +        opts->interpolation == INTERPOLATION_MOTION ? &pars->frame_interp_params : NULL;
 +    pars->frame_interp_params = p->next_opts->frame_interp_params;
 +    pars->frame_interp_params.algo = p->next_opts->frame_interp_algo;
++#if PL_API_VER >= 418
++    pars->frame_interp_params.visualize = p->next_opts->frame_interp_visualize;
++#endif
 +    // Reset frame interpolation errors before applying new settings.
 +    pl_renderer_reset_errors(p->rr, &(struct pl_render_errors){
 +        .errors = PL_RENDER_ERR_FRAME_INTERPOLATION,
@@ -342,7 +365,7 @@ index 6a9238cb0..35c065eb6 100644
      // Request as many frames as required from the decoder, depending on the
      // speed VPS/FPS ratio libplacebo may need more frames. Request frames up to
 diff --git a/video/out/vo.h b/video/out/vo.h
-index 1ad5d69c2..906f93d7d 100644
+index 1ad5d69..906f93d 100644
 --- a/video/out/vo.h
 +++ b/video/out/vo.h
 @@ -167,7 +167,7 @@ struct mp_pass_perf {
